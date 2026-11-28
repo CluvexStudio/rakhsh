@@ -129,7 +129,7 @@ fn fin_virtual_byte_and_ack_semantics() {
     // Sender acknowledges FIN when ack_to > fin_off
     let fin_off = 100u64;
     assert!(101 > fin_off); // FIN acked
-    assert!(!(100 > fin_off)); // Data acked, but FIN not yet acked
+    assert!(100 <= fin_off); // Data acked, but FIN not yet acked
 }
 
 #[test]
