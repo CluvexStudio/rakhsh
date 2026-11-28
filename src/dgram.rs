@@ -33,6 +33,10 @@ const TCP_MAX_RETRIES: u8 = 15;
 const TCP_MIN_RTO: Duration = Duration::from_millis(200);
 const TCP_MAX_RTO: Duration = Duration::from_secs(4);
 const TCP_TICK: Duration = Duration::from_millis(25);
+// How long a finished receiver is kept after FIN so a sender on a lossy
+// path (RTO up to TCP_MAX_RTO) can still retransmit and be acked. This is
+// a time limit, not a tick count: the drive loop also wakes on notify.
+const TCP_FIN_REAP: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -1263,7 +1267,7 @@ struct Rcv {
     fin_delivered: bool,
     acked_upto: u64,
     dirty: bool,
-    fin_ticks: u16,
+    fin_since: Option<Instant>,
     to_sink: VecDeque<SinkMsg>,
 }
 
@@ -1277,7 +1281,7 @@ impl Rcv {
             fin_delivered: false,
             acked_upto: 0,
             dirty: false,
-            fin_ticks: 0,
+            fin_since: None,
             to_sink: VecDeque::new(),
         }
     }
@@ -1581,7 +1585,7 @@ impl TcpMux {
             r.fin_off = Some(off);
         }
         r.dirty = true;
-        r.fin_ticks = 0;
+        r.fin_since = Some(Instant::now());
         if r.want >= off {
             if r.want == off {
                 r.want = off + 1;
@@ -1721,8 +1725,8 @@ impl TcpMux {
                 for (sid, r) in rcvs.iter_mut() {
                     if let Some(fin) = r.fin_off {
                         if r.want > fin {
-                            r.fin_ticks += 1;
-                            if r.fin_ticks > 320 {
+                            let since = *r.fin_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() > TCP_FIN_REAP {
                                 reap.push(*sid);
                                 continue;
                             }

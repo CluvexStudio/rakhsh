@@ -178,3 +178,59 @@ fn retransmitted_fin_sets_dirty_and_delivers_once() {
     assert_eq!(r.want, 101);
     assert_eq!(r.to_sink.len(), 1);
 }
+
+async fn dummy_mux() -> Arc<TcpMux> {
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    std::mem::forget(sink);
+    let carrier = shabdiz::carrier::udp::Udp::connect("127.0.0.1:0".parse().unwrap(), sink_addr)
+        .await
+        .unwrap();
+    let keys = shabdiz::crypto::Keys::new([1u8; 8], [7u8; 32], [9u8; 32], true);
+    let params = shabdiz::handshake::Params {
+        cid: [1u8; 8],
+        payload_mtu: 1400,
+        keepalive_secs: 0,
+    };
+    let handle = shabdiz::session::start(
+        Arc::new(carrier),
+        keys,
+        params,
+        shabdiz::session::Role::Dialer,
+        shabdiz::session::Config::default(),
+        None,
+    );
+    Arc::new(TcpMux::new(Arc::new(handle)))
+}
+
+#[tokio::test]
+async fn rcv_reap_waits_for_time_not_drive_iterations() {
+    // The reap delay after FIN is 8 s of time, so a sender on a lossy path
+    // (RTO up to 4 s) can still retransmit and be acked. The drive loop also
+    // wakes on notify (every on_data/on_ack/on_fin), so a tick count would
+    // run out far faster than 8 s under load. Before the fix this test
+    // failed: the receiver was reaped after about 0.6 s of notify wakes.
+    let mux = dummy_mux().await;
+    let sid = 42u32;
+    {
+        let mut r = Rcv::new();
+        r.fin_off = Some(0);
+        r.want = 1; // FIN virtual byte consumed, fin delivered
+        r.fin_delivered = true;
+        mux.rcv.lock().unwrap().insert(sid, r);
+    }
+    let drive = tokio::spawn(mux.clone().drive());
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        mux.notify.notify_one();
+        tokio::task::yield_now().await;
+    }
+    let still_there = mux.rcv.lock().unwrap().contains_key(&sid);
+    drive.abort();
+    assert!(
+        still_there,
+        "rcv for sid {sid} was reaped after only {:?} of notify-driven drive \
+         iterations; the reap is supposed to take about 8 s of time",
+        start.elapsed()
+    );
+}
