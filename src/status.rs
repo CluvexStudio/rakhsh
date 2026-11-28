@@ -1,13 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::Config;
+use crate::lanehealth::{LaneHealth, State};
 
 static METRICS: OnceLock<Arc<Metrics>> = OnceLock::new();
 
@@ -41,7 +42,7 @@ pub fn socket_path(cfg: &Config) -> String {
     cfg.control_socket.clone().unwrap_or_else(default_socket)
 }
 
-#[derive(Default)]
+#[derive(Clone)]
 struct LaneInfo {
     label: String,
     up_since: Option<Instant>,
@@ -51,6 +52,33 @@ struct LaneInfo {
     pongs: u64,
     waiting: bool,
     last_ping: Option<Instant>,
+    bytes_tx: u64,
+    bytes_rx: u64,
+    rate_bps: f64,
+    last_rate_bytes: u64,
+    score: f64,
+    health: LaneHealth,
+}
+
+impl Default for LaneInfo {
+    fn default() -> Self {
+        LaneInfo {
+            label: String::new(),
+            up_since: None,
+            rtt_ms: None,
+            jitter_ms: 0.0,
+            pings: 0,
+            pongs: 0,
+            waiting: false,
+            last_ping: None,
+            bytes_tx: 0,
+            bytes_rx: 0,
+            rate_bps: 0.0,
+            last_rate_bytes: 0,
+            score: 100.0,
+            health: LaneHealth::new(Instant::now()),
+        }
+    }
 }
 
 impl LaneInfo {
@@ -60,6 +88,20 @@ impl LaneInfo {
         } else {
             (self.pings - self.pongs.min(self.pings)) as f64 * 100.0 / self.pings as f64
         }
+    }
+}
+
+/// What the link chooser needs from a lane, copied out of the lane map.
+#[derive(Clone, Copy, Debug)]
+pub struct LaneView {
+    pub healthy: bool,
+    pub srtt_ms: Option<f64>,
+}
+
+fn state_name(state: State) -> &'static str {
+    match state {
+        State::Healthy => "healthy",
+        State::Degraded => "degraded",
     }
 }
 
@@ -153,6 +195,31 @@ pub fn init(cfg: &Config, role: &str) -> Arc<Metrics> {
             last_rx = rx;
             m.peak_tx_bps.fetch_max(tx_bps, Relaxed);
             m.peak_rx_bps.fetch_max(rx_bps, Relaxed);
+            {
+                let mut lanes = m.lanes.lock().unwrap();
+                let now = Instant::now();
+                for (id, lane) in lanes.iter_mut() {
+                    let cur = lane.bytes_tx.wrapping_add(lane.bytes_rx);
+                    let delta = cur.wrapping_sub(lane.last_rate_bytes) as f64;
+                    lane.last_rate_bytes = cur;
+                    let cur_bps = (delta * 8.0) / dt;
+                    lane.rate_bps = if lane.rate_bps <= 0.0 {
+                        cur_bps
+                    } else {
+                        0.3 * cur_bps + 0.7 * lane.rate_bps
+                    };
+
+                    if let Some(state) = lane.health.tick(now) {
+                        info!(
+                            "lane {id} {}: cur {:.0} ms, baseline {:.0} ms",
+                            state_name(state),
+                            lane.health.cur_ms(now).unwrap_or(0.0),
+                            lane.health.baseline_ms(now).unwrap_or(0.0)
+                        );
+                    }
+                    lane.score = 100.0 / lane.health.inflation(now).max(1.0);
+                }
+            }
             let (cpu_pct, sys_cpu_pct) = m.cpu.lock().unwrap().tick(dt);
             let (rss_kb, _) = self_mem();
             let (mt, ma) = sys_mem();
@@ -222,17 +289,33 @@ impl Metrics {
         self.lanes.lock().unwrap().remove(&id);
     }
 
+    pub fn lane_tx(&self, id: u64, bytes: usize) {
+        if let Some(l) = self.lanes.lock().unwrap().get_mut(&id) {
+            l.bytes_tx = l.bytes_tx.wrapping_add(bytes as u64);
+        }
+    }
+
+    pub fn lane_rx(&self, id: u64, bytes: usize) {
+        if let Some(l) = self.lanes.lock().unwrap().get_mut(&id) {
+            l.bytes_rx = l.bytes_rx.wrapping_add(bytes as u64);
+        }
+    }
+
     pub fn ping_sent(&self, id: u64) {
+        let now = Instant::now();
         if let Some(l) = self.lanes.lock().unwrap().get_mut(&id) {
             l.pings += 1;
             l.waiting = true;
-            l.last_ping = Some(Instant::now());
+            l.last_ping = Some(now);
+            l.health.ping_sent(now);
         }
     }
 
     pub fn pong_recv(&self, id: u64) {
+        let now = Instant::now();
         let mut g = self.lanes.lock().unwrap();
         let Some(l) = g.get_mut(&id) else { return };
+        l.health.pong_recv(now);
         let Some(t) = l.last_ping.take() else { return };
         if !l.waiting {
             return;
@@ -251,6 +334,24 @@ impl Metrics {
                 l.rtt_ms = Some(0.875 * prev + 0.125 * rtt);
             }
         }
+    }
+
+    /// One locked pass over the lanes, copied out for the linker.
+    pub fn lane_views(&self) -> HashMap<u64, LaneView> {
+        self.lanes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, l)| {
+                (
+                    *id,
+                    LaneView {
+                        healthy: l.health.state() == State::Healthy,
+                        srtt_ms: l.health.srtt_ms(),
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -293,6 +394,9 @@ impl Metrics {
                 rtt_ms: l.rtt_ms.map(round1),
                 jitter_ms: round1(l.jitter_ms),
                 loss_pct: round1(l.loss_pct()),
+                rate_mbps: round1(l.rate_bps / 1_000_000.0),
+                score: round1(l.score),
+                state: state_name(l.health.state()).to_string(),
             })
             .collect();
         let exit = self.role == "exit";
@@ -425,6 +529,12 @@ pub struct LinkSnap {
     pub rtt_ms: Option<f64>,
     pub jitter_ms: f64,
     pub loss_pct: f64,
+    #[serde(default)]
+    pub rate_mbps: f64,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub state: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Default)]
@@ -1010,12 +1120,15 @@ pub fn print_table(s: &Snapshot) {
                 .map(|r| format!("{r:.1} ms",))
                 .unwrap_or_else(|| "—".into());
             println!(
-                "    #{:<4}{:<10} up {:<8} rtt {rtt}  jitter {:.1} ms  loss {:.1}%",
+                "    #{:<4}{:<10} up {:<8} {:<9} rtt {rtt:<10} jitter {:.1} ms  loss {:.1}%  rate {:.1} Mbps  score {:.1}",
                 l.id,
                 l.label,
                 dur(l.up_secs),
+                l.state,
                 l.jitter_ms,
-                l.loss_pct
+                l.loss_pct,
+                l.rate_mbps,
+                l.score,
             );
         }
     }
