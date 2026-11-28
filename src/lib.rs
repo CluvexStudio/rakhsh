@@ -13,6 +13,7 @@ mod entry;
 mod exit;
 mod fleet;
 mod l3;
+pub mod lanehealth;
 mod limits;
 mod links;
 #[cfg(target_os = "macos")]
@@ -27,6 +28,7 @@ mod raw;
 #[path = "raw_stub.rs"]
 mod raw;
 mod resume;
+mod rng;
 mod route;
 mod session;
 mod stats;

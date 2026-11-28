@@ -9,9 +9,11 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tracing::{debug, info, warn};
 
+use crate::lanehealth::{self, Cand};
 use crate::limits::StreamMeter;
 use crate::noise::TAG;
 use crate::session::{write_all_chunks, WINDOW};
+use crate::status::LaneView;
 use crate::wire::{FLAG_PROXY, MAX_PAYLOAD};
 
 pub const R_OPEN: u8 = 10;
@@ -280,15 +282,75 @@ struct HubState {
     lanes: Vec<LaneRef>,
     rr: usize,
     closed: HashMap<u64, Instant>,
+    load: HashMap<u64, u32>,
+}
+
+/// The lane facts a pick needs, so the policy can be tested with a fake.
+pub trait LaneSource: Send + Sync {
+    fn views(&self) -> HashMap<u64, LaneView>;
+}
+
+impl LaneSource for crate::status::Metrics {
+    fn views(&self) -> HashMap<u64, LaneView> {
+        self.lane_views()
+    }
+}
+
+/// Reads the process-wide metrics, if this process has any.
+struct GlobalLanes;
+
+impl LaneSource for GlobalLanes {
+    fn views(&self) -> HashMap<u64, LaneView> {
+        crate::status::get()
+            .map(|m| m.lane_views())
+            .unwrap_or_default()
+    }
 }
 
 impl HubState {
-    fn pick(&mut self) -> Option<LaneRef> {
+    /// Recompute the per-lane stream counts from the live streams.
+    fn refresh_load(&mut self) {
+        let mut load: HashMap<u64, u32> = HashMap::new();
+        for s in self.streams.values() {
+            if let Some(id) = s.link.lock().unwrap().lane.as_ref().map(|l| l.id) {
+                *load.entry(id).or_insert(0) += 1;
+            }
+        }
+        self.load = load;
+    }
+
+    fn cands(&self, views: &HashMap<u64, LaneView>) -> Vec<Cand> {
+        self.lanes
+            .iter()
+            .map(|l| {
+                let view = views.get(&l.id);
+                Cand {
+                    id: l.id,
+                    healthy: view.is_none_or(|v| v.healthy),
+                    srtt_ms: view.and_then(|v| v.srtt_ms),
+                    streams: self.load.get(&l.id).copied().unwrap_or(0),
+                }
+            })
+            .collect()
+    }
+
+    fn pick(&mut self, adaptive: bool, source: &dyn LaneSource) -> Option<LaneRef> {
         if self.lanes.is_empty() {
             return None;
         }
+        let n = self.lanes.len();
+        if n == 1 || !adaptive {
+            let idx = self.rr % n;
+            self.rr = self.rr.wrapping_add(1);
+            return Some(self.lanes[idx].clone());
+        }
+
+        let c = self.cands(&source.views());
+        let idx = lanehealth::choose(&c, self.rr, None)?;
         self.rr = self.rr.wrapping_add(1);
-        Some(self.lanes[self.rr % self.lanes.len()].clone())
+        let lane = self.lanes.get(idx)?.clone();
+        *self.load.entry(lane.id).or_insert(0) += 1;
+        Some(lane)
     }
 }
 
@@ -301,7 +363,8 @@ pub fn from_cfg(cfg: &crate::config::Config, entry: bool) -> Option<Arc<Hub>> {
         "stream resumption on: TCP streams survive the loss of a lane (up to {}s without any lane)",
         grace.as_secs()
     );
-    Some(Hub::new(entry, grace))
+    let adaptive = cfg.link_policy.as_deref() == Some("adaptive");
+    Some(Hub::new(entry, grace, adaptive))
 }
 
 pub struct Hub {
@@ -310,32 +373,37 @@ pub struct Hub {
     entry: bool,
     grace: Duration,
     resent: AtomicU64,
-}
-
-fn random_u64() -> u64 {
-    use ring::rand::{SecureRandom, SystemRandom};
-    let mut b = [0u8; 8];
-    if SystemRandom::new().fill(&mut b).is_err() {
-        return std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64);
-    }
-    u64::from_be_bytes(b)
+    adaptive: bool,
+    source: Arc<dyn LaneSource>,
 }
 
 impl Hub {
-    pub fn new(entry: bool, grace: Duration) -> Arc<Hub> {
+    pub fn new(entry: bool, grace: Duration, adaptive: bool) -> Arc<Hub> {
+        Hub::with_source(entry, grace, adaptive, Arc::new(GlobalLanes))
+    }
+
+    /// A hub that reads its lane health from `source` instead of the global
+    /// metrics, so a test can hand it a table it controls.
+    pub fn with_source(
+        entry: bool,
+        grace: Duration,
+        adaptive: bool,
+        source: Arc<dyn LaneSource>,
+    ) -> Arc<Hub> {
         let hub = Arc::new(Hub {
             st: Mutex::new(HubState {
                 streams: HashMap::new(),
                 lanes: Vec::new(),
                 rr: 0,
                 closed: HashMap::new(),
+                load: HashMap::new(),
             }),
-            next_id: AtomicU64::new(random_u64()),
+            next_id: AtomicU64::new(crate::rng::random_u64()),
             entry,
             grace,
             resent: AtomicU64::new(0),
+            adaptive,
+            source,
         });
         let w = Arc::downgrade(&hub);
         tokio::spawn(async move {
@@ -361,18 +429,31 @@ impl Hub {
         self.resent.load(SeqCst)
     }
 
+    /// The lane a live stream is on, for tests that observe the policy.
+    #[cfg(test)]
+    pub fn lane_of(&self, stream: u64) -> Option<u64> {
+        let st = self.st.lock().unwrap();
+        st.streams
+            .get(&stream)
+            .and_then(|s| s.link.lock().unwrap().lane.as_ref().map(|l| l.id))
+    }
+
+    #[cfg(test)]
+    pub fn stream_ids(&self) -> Vec<u64> {
+        self.st.lock().unwrap().streams.keys().copied().collect()
+    }
+
     async fn tick(self: &Arc<Self>) {
-        let (todo, lane): (Vec<Arc<RStream>>, Option<LaneRef>) = {
+        let todo: Vec<Arc<RStream>> = {
             let mut st = self.st.lock().unwrap();
             st.closed
                 .retain(|_, t| t.elapsed() < Duration::from_secs(10));
-            let todo = st
-                .streams
+            st.refresh_load();
+            st.streams
                 .values()
                 .filter(|s| s.needs_attention())
                 .cloned()
-                .collect();
-            (todo, st.pick())
+                .collect()
         };
         for s in todo {
             if s.finished_for().is_some_and(|t| t > self.grace) {
@@ -384,9 +465,71 @@ impl Hub {
                     self.grace.as_secs()
                 );
                 s.abort(true).await;
-            } else if let (Some(_), Some(l)) = (s.detached_for(), lane.clone()) {
-                s.spawn_attach(l);
+            } else if s.detached_for().is_some() {
+                let lane = self
+                    .st
+                    .lock()
+                    .unwrap()
+                    .pick(self.adaptive, self.source.as_ref());
+                if let Some(l) = lane {
+                    s.spawn_attach(l);
+                }
             }
+        }
+
+        // Adaptive migration: a degraded lane loses streams one at a time, and
+        // the target is chosen by load and RTT, not by score rank. The decision
+        // uses the lane itself, never a comparison with its neighbours, so a
+        // healthy-but-busy lane is never drained.
+        let moves: Vec<(u64, u64, u64, Arc<RStream>, LaneRef)> = {
+            let mut st = self.st.lock().unwrap();
+            if !self.adaptive || st.lanes.len() < 2 {
+                Vec::new()
+            } else {
+                let views = self.source.views();
+                let mut c = st.cands(&views);
+                let from_ids = lanehealth::migrations(&c, lanehealth::MIGRATE_PER_TICK);
+                let mut moves = Vec::new();
+                for from in from_ids {
+                    let Some(s) = st
+                        .streams
+                        .values()
+                        .find(|s| {
+                            s.link
+                                .lock()
+                                .unwrap()
+                                .lane
+                                .as_ref()
+                                .is_some_and(|l| l.id == from)
+                        })
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let r = st.rr;
+                    st.rr = st.rr.wrapping_add(1);
+                    let Some(i) = lanehealth::choose(&c, r, Some(from)) else {
+                        continue;
+                    };
+                    let target = st.lanes.iter().find(|l| l.id == c[i].id).cloned();
+                    let Some(target) = target else { continue };
+                    if !s.detach_if(from) {
+                        continue;
+                    }
+                    if let Some(x) = c.iter_mut().find(|x| x.id == from) {
+                        x.streams = x.streams.saturating_sub(1);
+                    }
+                    if let Some(x) = c.iter_mut().find(|x| x.id == target.id) {
+                        x.streams += 1;
+                    }
+                    moves.push((s.id, from, target.id, s, target));
+                }
+                moves
+            }
+        };
+        for (id, from, to, s, lane) in moves {
+            info!("adaptive policy: moving stream {id:x} from lane {from} to lane {to}");
+            s.spawn_attach(lane);
         }
     }
 
@@ -403,7 +546,7 @@ impl Hub {
                 .collect();
             detached
                 .into_iter()
-                .filter_map(|s| st.pick().map(|l| (s, l)))
+                .filter_map(|s| st.pick(self.adaptive, self.source.as_ref()).map(|l| (s, l)))
                 .collect()
         };
         if !waiting.is_empty() {
@@ -415,32 +558,38 @@ impl Hub {
     }
 
     pub fn lane_down(self: &Arc<Self>, lane: u64) {
-        let (lost, other): (Vec<Arc<RStream>>, Option<LaneRef>) = {
+        let lost: Vec<Arc<RStream>> = {
             let mut st = self.st.lock().unwrap();
             st.lanes.retain(|x| x.id != lane);
-            let lost = st
-                .streams
+            st.streams
                 .values()
                 .filter(|s| s.detach_if(lane))
                 .cloned()
-                .collect();
-            (lost, st.pick())
+                .collect()
         };
         if lost.is_empty() {
             return;
         }
-        match other {
-            Some(l) => {
-                info!(
-                    "lane {lane} down: {} stream(s) move to lane {}",
-                    lost.len(),
-                    l.id
-                );
-                for s in lost {
-                    s.spawn_attach(l.clone());
-                }
+        let total = lost.len();
+        let mut waiting = 0usize;
+        for s in lost {
+            let target = self
+                .st
+                .lock()
+                .unwrap()
+                .pick(self.adaptive, self.source.as_ref());
+            match target {
+                Some(l) => s.spawn_attach(l),
+                None => waiting += 1,
             }
-            None => info!("lane {lane} down: {} stream(s) wait for a lane", lost.len()),
+        }
+        if waiting == total {
+            info!("lane {lane} down: {total} stream(s) wait for a lane");
+        } else {
+            info!(
+                "lane {lane} down: {} stream(s) move to another lane, {waiting} wait",
+                total - waiting
+            );
         }
     }
 
@@ -494,7 +643,11 @@ impl Hub {
         target: &str,
         client: Option<&str>,
     ) -> Option<Arc<RStream>> {
-        let lane = self.st.lock().unwrap().pick()?;
+        let lane = self
+            .st
+            .lock()
+            .unwrap()
+            .pick(self.adaptive, self.source.as_ref())?;
         let id = self.next_id.fetch_add(1, SeqCst);
         let frame = open_frame(id, client, target);
         let s = self.new_stream(id, Some(lane), Some(frame.clone()), false);
