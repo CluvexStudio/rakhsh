@@ -39,6 +39,26 @@ pub(crate) async fn write_all_chunks(
 pub type Streams = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Bytes>>>>;
 pub type Credits = Arc<Mutex<HashMap<u32, Arc<Semaphore>>>>;
 
+/// How often a lane pings, and whether the period is jittered.
+#[derive(Clone, Copy)]
+pub struct Probe {
+    /// Ping period.
+    pub secs: u64,
+    pub jitter: bool,
+    /// Heartbeat setting that the dead-lane timeout is derived from.
+    pub hb: u64,
+}
+
+impl Probe {
+    pub fn new(t: crate::config::Tuning, jitter: bool) -> Self {
+        Probe {
+            secs: t.probe,
+            jitter,
+            hb: t.heartbeat,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Session {
     pub lane_id: u64,
@@ -82,24 +102,57 @@ impl Drop for LaneTasks {
     }
 }
 
+/// Record a ping, then send it.
+///
+/// The order is load-bearing. A pong that is handled before its ping is
+/// recorded finds an empty queue, is dropped, and leaves the in-order match in
+/// `LaneHealth` one ping behind for the life of the lane. Both effects happen
+/// here so the order can be pinned by a test.
+async fn probe_round(
+    lane_id: u64,
+    record: impl FnOnce(u64),
+    send: impl std::future::Future<Output = Result<(), mpsc::error::SendError<Vec<u8>>>>,
+) -> Result<(), mpsc::error::SendError<Vec<u8>>> {
+    record(lane_id);
+    send.await
+}
+
+/// One ping each period, until the lane closes.
+///
+/// With `jitter`, each interval is 80%-120% of the period, so the probes of
+/// several lanes do not fall into a pattern that a policer can learn.
 pub fn spawn_heartbeat(
     out_tx: mpsc::Sender<Vec<u8>>,
     secs: u64,
     lane_id: u64,
+    jitter: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if secs == 0 {
         return None;
     }
     Some(tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
-        tick.tick().await;
+        let period = std::time::Duration::from_secs(secs);
+        let mut next = period;
         loop {
-            tick.tick().await;
-            if out_tx.send(crate::wire::ping()).await.is_err() {
+            tokio::time::sleep(next).await;
+            next = if jitter {
+                period.mul_f64(0.8 + (crate::rng::random_u64() % 401) as f64 / 1000.0)
+            } else {
+                period
+            };
+            let sent = probe_round(
+                lane_id,
+                |id| {
+                    if let Some(m) = crate::status::get() {
+                        m.ping_sent(id);
+                    }
+                },
+                out_tx.send(crate::wire::ping()),
+            )
+            .await;
+            let sent = sent.is_ok();
+            if !sent {
                 break;
-            }
-            if let Some(m) = crate::status::get() {
-                m.ping_sent(lane_id);
             }
         }
     }))
@@ -109,17 +162,26 @@ pub fn spawn_writer(
     mut tx: BoxTx,
     enc: Enc,
     mut rx: mpsc::Receiver<Vec<u8>>,
+    lane_id: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(mut plain) = rx.recv().await {
+            let len = plain.len();
             enc.seal_in_place(&mut plain);
             if tx.send(plain).await.is_err() {
                 break;
             }
+            if let Some(m) = crate::status::get() {
+                m.lane_tx(lane_id, len);
+            }
             while let Ok(mut plain) = rx.try_recv() {
+                let len = plain.len();
                 enc.seal_in_place(&mut plain);
                 if tx.send(plain).await.is_err() {
                     return;
+                }
+                if let Some(m) = crate::status::get() {
+                    m.lane_tx(lane_id, len);
                 }
             }
             if tx.flush().await.is_err() {
