@@ -12,10 +12,16 @@ use crate::config::Config;
 use crate::noise::{Enc, Keys};
 
 pub type Serve = Arc<
-    dyn Fn(u64, String, BoxTx, BoxRx, Enc) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
+    dyn Fn(u64, u64, String, BoxTx, BoxRx, Enc) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
         + Send
         + Sync,
 >;
+
+fn peer_id(key: &[u8; 32]) -> u64 {
+    u64::from_be_bytes([
+        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+    ])
+}
 
 const STAGGER: Duration = Duration::from_millis(1200);
 const PENALTY_BASE: Duration = Duration::from_secs(3);
@@ -165,8 +171,7 @@ pub fn describe(cfg: &Config) -> Result<Vec<String>> {
         s.policy,
         s.timeout.as_secs(),
         s.probe
-            .map(|p| format!("{}s", p.as_secs()))
-            .unwrap_or_else(|| "never".into())
+            .map_or_else(|| "never".into(), |p| format!("{}s", p.as_secs()))
     )];
     for (i, p) in pts.iter().enumerate() {
         out.push(format!("  {}. {}", i + 1, p.label()));
@@ -236,7 +241,7 @@ pub async fn listen(cfg: &Config, keys: Keys, serve: Serve) -> Result<()> {
                         "lane {lane_id} authenticated via {label} as {}",
                         keys.admitted_name(admitted)
                     );
-                    if let Err(e) = serve(lane_id, kind, tx, rx, enc).await {
+                    if let Err(e) = serve(lane_id, admitted as u64, kind, tx, rx, enc).await {
                         warn!("lane {lane_id} ended: {e:#}");
                     }
                 });
@@ -449,7 +454,14 @@ pub async fn dial_lanes(cfg: &Config, keys: Keys, serve: Serve) -> Result<()> {
                     info!("lane {lane_id} up via {}", d.points[idx].label());
                     let started = Instant::now();
                     let outcome = {
-                        let fut = serve(lane_id, d.points[idx].kind.clone(), est.tx, est.rx, est.enc);
+                        let fut = serve(
+                            lane_id,
+                            peer_id(&d.points[idx].peer),
+                            d.points[idx].kind.clone(),
+                            est.tx,
+                            est.rx,
+                            est.enc,
+                        );
                         tokio::pin!(fut);
                         tokio::select! {
                             r = &mut fut => Outcome::Ended(r),

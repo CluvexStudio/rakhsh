@@ -82,7 +82,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     }
     let serve: links::Serve = {
         let (l3, hub) = (l3.clone(), hub.clone());
-        Arc::new(move |lane_id, carrier, tx, rx, enc| {
+        Arc::new(move |lane_id, peer, carrier, tx, rx, enc| {
             let (l3, hub, gauge) = (l3.clone(), hub.clone(), stream_gauge.clone());
             Box::pin(async move {
                 if let Some(m) = crate::status::get() {
@@ -95,7 +95,7 @@ pub async fn run(cfg: Config) -> Result<()> {
                     hb,
                     stream_gauge: gauge,
                 };
-                let r = serve_exit_lane(tx, rx, lane_id, ctx).await;
+                let r = serve_exit_lane(tx, rx, lane_id, peer, ctx).await;
                 if let Some(m) = crate::status::get() {
                     m.lane_down(lane_id);
                 }
@@ -118,7 +118,13 @@ struct ExitCtx {
     stream_gauge: Arc<AtomicUsize>,
 }
 
-async fn serve_exit_lane(tx: BoxTx, mut rx: BoxRx, lane_id: u64, ctx: ExitCtx) -> Result<()> {
+async fn serve_exit_lane(
+    tx: BoxTx,
+    mut rx: BoxRx,
+    lane_id: u64,
+    peer: u64,
+    ctx: ExitCtx,
+) -> Result<()> {
     let ExitCtx {
         enc,
         l3,
@@ -170,7 +176,7 @@ async fn serve_exit_lane(tx: BoxTx, mut rx: BoxRx, lane_id: u64, ctx: ExitCtx) -
         _tasks: tasks,
     };
     if let Some(h) = hub {
-        h.lane_up(lane_id, out_tx.clone());
+        h.lane_up(lane_id, peer, out_tx.clone());
     }
 
     loop {

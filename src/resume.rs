@@ -261,6 +261,7 @@ enum Ev {
 #[derive(Clone)]
 struct LaneRef {
     id: u64,
+    peer: u64,
     tx: mpsc::Sender<Vec<u8>>,
 }
 
@@ -284,6 +285,19 @@ impl HubState {
         }
         self.rr = self.rr.wrapping_add(1);
         Some(self.lanes[self.rr % self.lanes.len()].clone())
+    }
+
+    fn pick_peer(&mut self, peer: u64) -> Option<LaneRef> {
+        let n = self.lanes.iter().filter(|l| l.peer == peer).count();
+        if n == 0 {
+            return None;
+        }
+        self.rr = self.rr.wrapping_add(1);
+        self.lanes
+            .iter()
+            .filter(|l| l.peer == peer)
+            .nth(self.rr % n)
+            .cloned()
     }
 }
 
@@ -352,17 +366,15 @@ impl Hub {
     }
 
     async fn tick(self: &Arc<Self>) {
-        let (todo, lane): (Vec<Arc<RStream>>, Option<LaneRef>) = {
+        let todo: Vec<Arc<RStream>> = {
             let mut st = self.st.lock().unwrap();
             st.closed
                 .retain(|_, t| t.elapsed() < Duration::from_secs(10));
-            let todo = st
-                .streams
+            st.streams
                 .values()
                 .filter(|s| s.needs_attention())
                 .cloned()
-                .collect();
-            (todo, st.pick())
+                .collect()
         };
         for s in todo {
             if s.finished_for().is_some_and(|t| t > self.grace) {
@@ -374,26 +386,29 @@ impl Hub {
                     self.grace.as_secs()
                 );
                 s.abort(true).await;
-            } else if let (Some(_), Some(l)) = (s.detached_for(), lane.clone()) {
-                s.spawn_attach(l);
+            } else if s.detached_for().is_some() {
+                let l = self.st.lock().unwrap().pick_peer(s.peer);
+                if let Some(l) = l {
+                    s.spawn_attach(l);
+                }
             }
         }
     }
 
-    pub fn lane_up(self: &Arc<Self>, lane: u64, tx: mpsc::Sender<Vec<u8>>) {
+    pub fn lane_up(self: &Arc<Self>, lane: u64, peer: u64, tx: mpsc::Sender<Vec<u8>>) {
         let waiting: Vec<(Arc<RStream>, LaneRef)> = {
             let mut st = self.st.lock().unwrap();
             st.lanes.retain(|x| x.id != lane);
-            st.lanes.push(LaneRef { id: lane, tx });
+            st.lanes.push(LaneRef { id: lane, peer, tx });
             let detached: Vec<Arc<RStream>> = st
                 .streams
                 .values()
-                .filter(|s| s.detached_for().is_some())
+                .filter(|s| s.peer == peer && s.detached_for().is_some())
                 .cloned()
                 .collect();
             detached
                 .into_iter()
-                .filter_map(|s| st.pick().map(|l| (s, l)))
+                .filter_map(|s| st.pick_peer(peer).map(|l| (s, l)))
                 .collect()
         };
         if !waiting.is_empty() {
@@ -405,32 +420,37 @@ impl Hub {
     }
 
     pub fn lane_down(self: &Arc<Self>, lane: u64) {
-        let (lost, other): (Vec<Arc<RStream>>, Option<LaneRef>) = {
+        let moves: Vec<(Arc<RStream>, Option<LaneRef>)> = {
             let mut st = self.st.lock().unwrap();
             st.lanes.retain(|x| x.id != lane);
-            let lost = st
+            let lost: Vec<Arc<RStream>> = st
                 .streams
                 .values()
                 .filter(|s| s.detach_if(lane))
                 .cloned()
                 .collect();
-            (lost, st.pick())
+            lost.into_iter()
+                .map(|s| {
+                    let l = st.pick_peer(s.peer);
+                    (s, l)
+                })
+                .collect()
         };
-        if lost.is_empty() {
+        if moves.is_empty() {
             return;
         }
-        match other {
-            Some(l) => {
-                info!(
-                    "lane {lane} down: {} stream(s) move to lane {}",
-                    lost.len(),
-                    l.id
-                );
-                for s in lost {
-                    s.spawn_attach(l.clone());
-                }
+        let moved = moves.iter().filter(|(_, l)| l.is_some()).count();
+        let waiting = moves.len() - moved;
+        if moved > 0 {
+            info!("lane {lane} down: {moved} stream(s) move to another lane of the same peer");
+        }
+        if waiting > 0 {
+            info!("lane {lane} down: {waiting} stream(s) wait for a lane to their peer");
+        }
+        for (s, l) in moves {
+            if let Some(l) = l {
+                s.spawn_attach(l);
             }
-            None => info!("lane {lane} down: {} stream(s) wait for a lane", lost.len()),
         }
     }
 
@@ -451,8 +471,10 @@ impl Hub {
         } else {
             None
         };
+        let peer = lane.as_ref().map_or(0, |l| l.peer);
         let s = Arc::new(RStream {
             id,
+            peer,
             hub: Arc::downgrade(self),
             entry: self.entry,
             link: Mutex::new(Link {
@@ -575,6 +597,7 @@ impl Hub {
 
 pub struct RStream {
     id: u64,
+    peer: u64,
     hub: Weak<Hub>,
     entry: bool,
     link: Mutex<Link>,

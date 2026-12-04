@@ -114,13 +114,13 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let serve: links::Serve = {
         let (pool, l3) = (pool.clone(), l3.clone());
-        Arc::new(move |lane_id, carrier, tx, rx, enc| {
+        Arc::new(move |lane_id, peer, carrier, tx, rx, enc| {
             let (pool, l3) = (pool.clone(), l3.clone());
             Box::pin(async move {
                 if let Some(m) = crate::status::get() {
                     m.lane_up(lane_id, &carrier);
                 }
-                let r = serve_entry_lane(tx, rx, enc, lane_id, &pool, &l3, hb).await;
+                let r = serve_entry_lane(tx, rx, enc, (lane_id, peer), &pool, &l3, hb).await;
                 if let Some(m) = crate::status::get() {
                     m.lane_down(lane_id);
                 }
@@ -139,11 +139,12 @@ async fn serve_entry_lane(
     tx: BoxTx,
     mut rx: BoxRx,
     enc: Enc,
-    lane_id: u64,
+    lane: (u64, u64),
     pool: &Pool,
     l3: &Option<Arc<L3>>,
     hb: u64,
 ) -> Result<()> {
+    let (lane_id, peer) = lane;
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(1024);
     if let Some(l3) = l3 {
         l3.add_lane(out_tx.clone());
@@ -176,7 +177,7 @@ async fn serve_entry_lane(
         _tasks: tasks,
     };
     if let Some(h) = &pool.hub {
-        h.lane_up(lane_id, out_tx.clone());
+        h.lane_up(lane_id, peer, out_tx.clone());
     }
 
     loop {
