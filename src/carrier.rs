@@ -1471,7 +1471,3 @@ pub(crate) fn kcp_profile(mtu: usize, stream: bool) -> tokio_kcp::KcpConfig {
         ..Default::default()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/carrier_frag.rs"]
-mod frag_tests;

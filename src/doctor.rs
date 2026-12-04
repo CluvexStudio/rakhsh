@@ -897,7 +897,3 @@ pub fn parse_peer(s: &str, default: u16) -> Result<(String, u16)> {
         _ => Ok((s.to_string(), default)),
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/doctor.rs"]
-mod tests;

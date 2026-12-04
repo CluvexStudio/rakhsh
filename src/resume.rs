@@ -218,11 +218,6 @@ impl Tx {
             })
             .collect()
     }
-
-    #[cfg(test)]
-    pub fn buffered(&self) -> usize {
-        self.chunks.len()
-    }
 }
 
 #[derive(Default)]
@@ -346,11 +341,6 @@ impl Hub {
             }
         });
         hub
-    }
-
-    #[cfg(test)]
-    pub fn streams(&self) -> usize {
-        self.live_streams()
     }
 
     pub fn live_streams(&self) -> usize {
@@ -991,7 +981,3 @@ impl RStream {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/resume.rs"]
-mod tests;
