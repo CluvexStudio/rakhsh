@@ -24,7 +24,7 @@ pub(crate) fn local_src_ip(peer: Ipv4Addr) -> Result<Ipv4Addr> {
     {
         std::net::IpAddr::V4(v4) => Ok(v4),
         std::net::IpAddr::V6(_) => {
-            bail!("faketcp rides on IPv4; this host routed the peer over IPv6")
+            bail!("this carrier rides on IPv4; this host routed the peer over IPv6")
         }
     }
 }

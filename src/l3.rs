@@ -38,7 +38,7 @@ impl L3 {
         if v.is_empty() {
             return None;
         }
-        let span = self.paths.map(|p| p.min(v.len())).unwrap_or(v.len()).max(1);
+        let span = self.paths.map_or(v.len(), |p| p.min(v.len())).max(1);
         let i = self.rr.fetch_add(1, SeqCst) % span;
         Some(v[i].clone())
     }
@@ -217,7 +217,7 @@ fn parse_addrs(s: &str) -> Result<Vec<(IpAddr, u8)>> {
 }
 
 fn inner_is_v6(pkt: &[u8]) -> bool {
-    pkt.first().map(|b| b >> 4 == 6).unwrap_or(false)
+    pkt.first().is_some_and(|b| b >> 4 == 6)
 }
 
 fn gre_wrap(pkt: &[u8], key: Option<u32>) -> Vec<u8> {

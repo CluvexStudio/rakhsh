@@ -113,8 +113,7 @@ pub fn init(cfg: &Config, role: &str) -> Arc<Metrics> {
         carrier: cfg.carrier.clone().unwrap_or_else(|| "tcp".into()),
         encryption: cfg
             .crypto_mode()
-            .map(|x| x.as_str().to_string())
-            .unwrap_or_else(|_| "full".into()),
+            .map_or_else(|_| "full".into(), |x| x.as_str().to_string()),
         resume: cfg.resume,
         target_lanes: cfg.lanes.unwrap_or(4),
         lanes_up: AtomicUsize::new(0),
@@ -262,8 +261,7 @@ impl Metrics {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|a| a.load(Relaxed))
-            .unwrap_or(0);
+            .map_or(0, |a| a.load(Relaxed));
         let resume_stats = self
             .hub
             .lock()
@@ -289,7 +287,7 @@ impl Metrics {
             .map(|(id, l)| LinkSnap {
                 id: *id,
                 label: l.label.clone(),
-                up_secs: l.up_since.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+                up_secs: l.up_since.map_or(0, |t| t.elapsed().as_secs()),
                 rtt_ms: l.rtt_ms.map(round1),
                 jitter_ms: round1(l.jitter_ms),
                 loss_pct: round1(l.loss_pct()),
@@ -662,8 +660,7 @@ pub async fn query(path: &str) -> anyhow::Result<Snapshot> {
 #[cfg(target_os = "linux")]
 fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "node".into())
+        .map_or_else(|_| "node".into(), |s| s.trim().to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -906,8 +903,7 @@ fn parse_stat_cpu(s: &str) -> (u64, u64) {
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn mbit(bps: u64) -> String {
@@ -1007,8 +1003,7 @@ pub fn print_table(s: &Snapshot) {
         for l in &s.links {
             let rtt = l
                 .rtt_ms
-                .map(|r| format!("{r:.1} ms",))
-                .unwrap_or_else(|| "—".into());
+                .map_or_else(|| "—".into(), |r| format!("{r:.1} ms",));
             println!(
                 "    #{:<4}{:<10} up {:<8} rtt {rtt}  jitter {:.1} ms  loss {:.1}%",
                 l.id,

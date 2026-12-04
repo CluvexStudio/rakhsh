@@ -152,7 +152,7 @@ impl Period {
             None | Some("month") => Ok(Period::Month),
             Some("day") => Ok(Period::Day),
             Some("week") => Ok(Period::Week),
-            Some("never") | Some("total") => Ok(Period::Never),
+            Some("never" | "total") => Ok(Period::Never),
             Some(o) => bail!("quota_period must be day, week, month or never (got {o:?})"),
         }
     }
@@ -181,8 +181,7 @@ impl Period {
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 fn date(unix: i64) -> String {
@@ -410,20 +409,18 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 
 impl Limiter {
     pub fn new(cfg: &Config, run: bool) -> Result<Arc<Limiter>> {
-        let path = cfg
-            .quota_state
-            .clone()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
+        let path = cfg.quota_state.clone().map_or_else(
+            || {
                 let dir = cfg
                     .source
                     .as_deref()
                     .and_then(Path::parent)
                     .filter(|p| !p.as_os_str().is_empty());
-                dir.map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("."))
+                dir.map_or_else(|| PathBuf::from("."), Path::to_path_buf)
                     .join("rakhsh-quota.json")
-            });
+            },
+            PathBuf::from,
+        );
         let l = Arc::new(Limiter {
             global: Mutex::new(None),
             quotas: Mutex::new(Vec::new()),

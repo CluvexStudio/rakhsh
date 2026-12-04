@@ -612,8 +612,7 @@ impl SpoofLink {
         }
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() / self.epoch_secs)
-            .unwrap_or(0)
+            .map_or(0, |d| d.as_secs() / self.epoch_secs)
     }
 
     fn build(&self, peer: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
@@ -731,8 +730,7 @@ fn quiet(cmd: &str, args: &[&str]) -> bool {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 fn nft_load(script: &str) -> bool {
@@ -750,9 +748,8 @@ fn nft_load(script: &str) -> bool {
     let wrote = child
         .stdin
         .take()
-        .map(|mut s| s.write_all(script.as_bytes()).is_ok())
-        .unwrap_or(false);
-    child.wait().map(|s| s.success()).unwrap_or(false) && wrote
+        .is_some_and(|mut s| s.write_all(script.as_bytes()).is_ok());
+    child.wait().is_ok_and(|s| s.success()) && wrote
 }
 
 fn text(cmd: &str, args: &[&str]) -> Option<String> {
@@ -1283,15 +1280,6 @@ async fn quic_over_raw(
     ))
 }
 
-fn src_ip_for(peer: Ipv4Addr) -> Result<Ipv4Addr> {
-    let u = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    u.connect(SocketAddrV4::new(peer, 9))?;
-    match u.local_addr()?.ip() {
-        std::net::IpAddr::V4(a) => Ok(a),
-        _ => Err(anyhow!("no ipv4 source")),
-    }
-}
-
 #[derive(Clone, Default)]
 pub struct SpoofOpts {
     pub pool: Vec<Ipv4Addr>,
@@ -1349,7 +1337,7 @@ pub async fn connect(
             let link = FakeTcpLink {
                 sock: AsyncRaw::new(Protocol::TCP, false)?,
                 peer: Peer::new(peer),
-                src_ip: src_ip_for(anchor)?,
+                src_ip: crate::craft::local_src_ip(anchor)?,
                 sport,
                 dport,
                 seq: AtomicU32::new(1),
@@ -1363,15 +1351,14 @@ pub async fn connect(
         "spoof" => {
             let anchor = peer.context("spoof needs a known peer ip")?;
             let pool = if spoof.pool.is_empty() {
-                vec![src_ip_for(anchor)?]
+                vec![crate::craft::local_src_ip(anchor)?]
             } else {
                 spoof.pool.clone()
             };
             let base = {
                 let nanos = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos() as u64)
-                    .unwrap_or(1);
+                    .map_or(1, |d| d.subsec_nanos() as u64);
                 nanos ^ ((SPOOF_SEQ.fetch_add(1, SeqCst) as u64) << 32) ^ ((sport as u64) << 16)
             };
             let sink = std::net::UdpSocket::bind(("0.0.0.0", sport))

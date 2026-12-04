@@ -283,8 +283,7 @@ async fn handle(
                 Err(err) => {
                     let code = err
                         .downcast_ref::<std::io::Error>()
-                        .map(proxy::socks_code)
-                        .unwrap_or(1);
+                        .map_or(1, proxy::socks_code);
                     reply_failed(&mut sock, req.kind, code).await;
                     return Err(err);
                 }

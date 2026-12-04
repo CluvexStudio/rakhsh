@@ -141,7 +141,7 @@ impl Keys {
     }
 
     pub fn admitted_name(&self, i: usize) -> &str {
-        self.names.get(i).map(String::as_str).unwrap_or("peer")
+        self.names.get(i).map_or("peer", String::as_str)
     }
 }
 

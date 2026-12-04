@@ -484,7 +484,7 @@ impl Dns {
             .await;
         let route = match self.engine.outs.get(&dec.outbound) {
             Some(Out::Block) => Where::Block,
-            Some(Out::Tunnel) | Some(Out::Socks { .. }) => Where::Remote,
+            Some(Out::Tunnel | Out::Socks { .. }) => Where::Remote,
             _ => Where::Local,
         };
         let early = fetched

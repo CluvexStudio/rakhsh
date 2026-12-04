@@ -108,7 +108,7 @@ impl Resolver {
     }
 
     pub fn has_real_certificate(&self) -> bool {
-        self.real.read().map(|r| *r).unwrap_or(false)
+        self.real.read().is_ok_and(|r| *r)
     }
 }
 
