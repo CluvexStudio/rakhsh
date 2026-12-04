@@ -308,7 +308,7 @@ create_tunnel(){
   ask "choice" 1 x
   if [ "$x" = 2 ]; then role="exit"; other_role="entry"; else role="entry"; other_role="exit"; fi
 
-  local ALL_CARRIERS="tcp tls ws wss quic quicv2 kcp faketcp l2tcp icmp \
+  local ALL_CARRIERS="tcp tls ws wss quic quicv2 kcp faketcp l2tcp icmp spoof \
 shabdiz-udp shabdiz-tcp shabdiz-gre shabdiz-gre6 shabdiz-ipip shabdiz-6to4 \
 shabdiz-etherip shabdiz-l2tp shabdiz-mpls shabdiz-esp shabdiz-l2 shabdiz-braid"
   while :; do
@@ -320,12 +320,12 @@ shabdiz-etherip shabdiz-l2tp shabdiz-mpls shabdiz-esp shabdiz-l2 shabdiz-braid"
     printf "    ${CYN}4${R}) ${B}kcp${R}    ${GRY}UDP ARQ for lossy links${R}\n"
     printf "    ${CYN}5${R}) ${B}tcp${R}    ${GRY}plain (fastest, no camouflage)${R}\n"
     printf "    ${CYN}6${R}) ${B}measure${R} ${GRY}test every carrier between the two servers, keep the best and the rest as fallbacks${R}\n"
-    printf "    ${CYN}7${R}) ${B}more…${R}  ${GRY}the full roster — QUIC, ws, raw (faketcp/l2tcp/icmp), shabdiz datagram incl. braid${R}\n"
+    printf "    ${CYN}7${R}) ${B}more…${R}  ${GRY}the full roster — QUIC, ws, raw (faketcp/l2tcp/icmp/spoof), shabdiz datagram incl. braid${R}\n"
     ask "choice" 1 c
     if [ "$c" = 7 ]; then
       printf "\n  Full roster — type the exact name:\n"
       printf "    ${B}stream${R}  ${GRY}(no root)${R}  tcp  tls  ws  wss  quic  quicv2  kcp\n"
-      printf "    ${B}raw${R}     ${GRY}(root)${R}     faketcp  l2tcp  icmp\n"
+      printf "    ${B}raw${R}     ${GRY}(root)${R}     faketcp  l2tcp  icmp  spoof\n"
       printf "    ${B}shabdiz${R} ${GRY}(socket)${R}   shabdiz-udp  shabdiz-tcp\n"
       printf "    ${B}shabdiz${R} ${GRY}(root)${R}     shabdiz-gre  shabdiz-gre6  shabdiz-ipip  shabdiz-6to4\n"
       printf "                        shabdiz-etherip  shabdiz-l2tp  shabdiz-mpls  shabdiz-esp\n"
@@ -384,9 +384,10 @@ shabdiz-etherip shabdiz-l2tp shabdiz-mpls shabdiz-esp shabdiz-l2 shabdiz-braid"
 
   local peer_args=()
   case "$carrier" in
-    faketcp|l2tcp|icmp|shabdiz-gre|shabdiz-gre6|shabdiz-ipip|shabdiz-6to4|shabdiz-etherip|shabdiz-l2tp|shabdiz-mpls|shabdiz-esp|shabdiz-l2|shabdiz-braid)
+    faketcp|l2tcp|icmp|spoof|shabdiz-gre|shabdiz-gre6|shabdiz-ipip|shabdiz-6to4|shabdiz-etherip|shabdiz-l2tp|shabdiz-mpls|shabdiz-esp|shabdiz-l2|shabdiz-braid)
       local dialer_role="entry"; [ "$listen_role" = entry ] && dialer_role="exit"
       warn "carrier ${B}$carrier${R} crafts its own packets: both ends need ${B}root${R}, an open firewall for its protocol, and each end must know the other's public IP."
+      [ "$carrier" = spoof ] && info "spoof forges its source address. By default it is this host's own; set ${B}spoof_src_ip${R} or ${B}spoof_src_pool${R} in the config to forge others, and check the path with ${B}rakhsh spoof-test${R}."
       local pip pdef=""
       [ "$role" = "$dialer_role" ] && [ "$carrier" != shabdiz-gre6 ] && pdef="${PUBIP:-}"
       while :; do
