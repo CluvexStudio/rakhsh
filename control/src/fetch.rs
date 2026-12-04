@@ -21,6 +21,7 @@ pub async fn fetch_node(n: Node) -> Value {
             if let Some(o) = v.as_object_mut() {
                 o.insert("name".into(), json!(n.name));
                 o.insert("offline".into(), json!(false));
+                o.insert("on_demand".into(), json!(n.on_demand));
             }
             v
         }

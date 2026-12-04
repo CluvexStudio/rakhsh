@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use teloxide::payloads::EditMessageTextSetters;
@@ -581,8 +581,21 @@ fn worst_loss(n: &Value) -> f64 {
         })
         .unwrap_or(0.0)
 }
+fn lanes(n: &Value) -> u64 {
+    match n["links"].as_array() {
+        Some(a) => a.len() as u64,
+        None => n["lanes_up"].as_u64().unwrap_or(0),
+    }
+}
+
+fn tunnel_down(n: &Value) -> bool {
+    n["on_demand"].as_bool() != Some(true)
+        && n["target_lanes"].as_u64().unwrap_or(0) > 0
+        && lanes(n) == 0
+}
+
 fn dot(n: &Value, tg: Option<&Telegram>) -> &'static str {
-    if n["offline"].as_bool() == Some(true) {
+    if n["offline"].as_bool() == Some(true) || tunnel_down(n) {
         return "🔴";
     }
     let (l, c) = (
@@ -610,12 +623,13 @@ fn fleet_summary(state: &Shared) -> String {
             continue;
         }
         s += &format!(
-            "\n{} <b>{name}</b> ({}) · ↓{} ↑{} · {} lanes · {} streams",
+            "\n{} <b>{name}</b> ({}) · ↓{} ↑{} · {}/{} lanes · {} streams",
             dot(n, tg),
             n["role"].as_str().unwrap_or("?"),
             mbit(f(n, "rx_bps")),
             mbit(f(n, "tx_bps")),
-            n["lanes_up"].as_u64().unwrap_or(0),
+            lanes(n),
+            n["target_lanes"].as_u64().unwrap_or(0),
             n["streams"].as_u64().unwrap_or(0),
         );
     }
@@ -632,11 +646,12 @@ fn node_detail(state: &Shared, name: &str) -> String {
     }
     let uptime = f(&n, "uptime_secs") as u64;
     format!(
-        "🟢 <b>{name}</b> ({role}) @ <code>{host}</code>\n\
+        "{mark} <b>{name}</b> ({role}) @ <code>{host}</code>\n\
          ↓ <b>{rx}</b> (peak {prx})\n↑ <b>{tx}</b> (peak {ptx})\n\
          lanes {lu}/{lt} · {rc} reconnects · {st} streams\n\
          CPU {cpu:.0}% · mem {mem:.0}% · load {load:.2}\n\
          carrier {carrier}, {enc}{resume} · up {up}",
+        mark = dot(&n, state.cfg.telegram.as_ref()),
         name = html_escape(name),
         role = n["role"].as_str().unwrap_or("?"),
         host = html_escape(n["host"].as_str().unwrap_or("?")),
@@ -644,7 +659,7 @@ fn node_detail(state: &Shared, name: &str) -> String {
         prx = mbit(f(&n, "peak_rx_bps")),
         tx = mbit(f(&n, "tx_bps")),
         ptx = mbit(f(&n, "peak_tx_bps")),
-        lu = n["lanes_up"].as_u64().unwrap_or(0),
+        lu = lanes(&n),
         lt = n["target_lanes"].as_u64().unwrap_or(0),
         rc = n["reconnects"].as_u64().unwrap_or(0),
         st = n["streams"].as_u64().unwrap_or(0),
@@ -706,8 +721,27 @@ impl Confirm {
     }
 }
 
+const CPU_HOLD: Duration = Duration::from_secs(180);
+
+#[derive(Default)]
+struct Hot {
+    since: HashMap<String, Instant>,
+}
+
+impl Hot {
+    fn saturated(&mut self, name: &str, high: bool, now: Instant) -> bool {
+        if !high {
+            self.since.remove(name);
+            return false;
+        }
+        let start = *self.since.entry(name.to_string()).or_insert(now);
+        now.duration_since(start) >= CPU_HOLD
+    }
+}
+
 async fn alerts(bot: Bot, state: Shared, tg: Telegram) {
     let mut confirm = Confirm::default();
+    let mut hot = Hot::default();
     tokio::time::sleep(Duration::from_secs(8)).await;
     let alert_kb = InlineKeyboardMarkup::new(vec![vec![
         btn("📊 Status", "status"),
@@ -715,9 +749,11 @@ async fn alerts(bot: Bot, state: Shared, tg: Telegram) {
     ]]);
     loop {
         let nodes = snap(&state);
+        let now = Instant::now();
         for n in &nodes {
             let name = n["name"].as_str().unwrap_or("?").to_string();
-            let (bucket, msg) = assess(n, &tg);
+            let saturated = hot.saturated(&name, f(n, "sys_cpu_pct") >= tg.cpu_pct, now);
+            let (bucket, msg) = assess(n, &tg, saturated);
             if confirm.observe(&name, bucket) {
                 let _ = bot
                     .send_message(ChatId(tg.chat), msg)
@@ -730,12 +766,21 @@ async fn alerts(bot: Bot, state: Shared, tg: Telegram) {
     }
 }
 
-fn assess(n: &Value, tg: &Telegram) -> (&'static str, String) {
+fn assess(n: &Value, tg: &Telegram, saturated: bool) -> (&'static str, String) {
     let name = n["name"].as_str().unwrap_or("?");
     if n["offline"].as_bool() == Some(true) {
         return (
             "down",
             format!("🔴 <b>{name}</b> is OFFLINE — the control center cannot reach it."),
+        );
+    }
+    if tunnel_down(n) {
+        return (
+            "tunnel",
+            format!(
+                "🔴 <b>{name}</b> tunnel is down — 0 of {} lanes up.",
+                n["target_lanes"].as_u64().unwrap_or(0)
+            ),
         );
     }
     let quota = n["quotas"]
@@ -759,11 +804,14 @@ fn assess(n: &Value, tg: &Telegram) -> (&'static str, String) {
             format!("🟠 <b>{name}</b> packet loss {loss:.1}% on a lane."),
         );
     }
-    let cpu = f(n, "sys_cpu_pct");
-    if cpu >= tg.cpu_pct {
+    if saturated {
         return (
             "cpu",
-            format!("🟠 <b>{name}</b> CPU {cpu:.0}% — the node is saturated."),
+            format!(
+                "🟠 <b>{name}</b> CPU {:.0}% for over {} minutes — the node is saturated.",
+                f(n, "sys_cpu_pct"),
+                CPU_HOLD.as_secs() / 60
+            ),
         );
     }
     ("ok", format!("🟢 <b>{name}</b> recovered — healthy again."))

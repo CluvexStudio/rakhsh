@@ -72,6 +72,7 @@ socket = "/run/rakhsh.sock"
 unit = "rakhsh"                      # systemd unit for Logs + Restart/Stop/Start
 config_path = "/root/rakhsh.toml"    # for config backups
 restart_at = "04:30"                 # optional: daily local time to auto-restart this node
+# on_demand = true                   # set it when the far end only connects now and then (a phone), so no lanes up is not an alert
 
 [telegram]                           # optional
 token = "123456:ABC-DEF..."          # from @BotFather
@@ -116,8 +117,9 @@ Everything is reachable by tapping too: home -> status / nodes / speed test, and
 speed test and **Restart** (which asks first). Stop, start and config backups stay in the panel,
 the bot never leaves a node down.
 
-And it sends **alerts** on its own when a node goes offline, a lane's loss or the system CPU crosses the
-threshold, or a quota is nearly full, and once more when it recovers (debounced, not repeated).
+And it sends **alerts** on its own when a node goes offline, its tunnel has no lanes up, a lane's loss crosses
+the threshold, the system CPU stays above its threshold for three minutes, or a quota is nearly full, and once
+more when it recovers (debounced, not repeated).
 
 ## Backup & scheduled restart
 

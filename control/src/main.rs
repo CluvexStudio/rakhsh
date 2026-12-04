@@ -120,6 +120,8 @@ pub struct Node {
     pub config_path: Option<String>,
     pub restart_at: Option<String>,
     pub ssh_key: Option<String>,
+    #[serde(default)]
+    pub on_demand: bool,
 }
 
 fn d_sock() -> String {

@@ -12,7 +12,7 @@ refresh = 2                      # seconds between fleet refreshes
 # token = "123456:ABC-DEF..."
 # chat = 123456789
 # loss_pct = 5                   # alert when a lane's loss exceeds this
-# cpu_pct = 92                   # alert when system CPU exceeds this
+# cpu_pct = 92                   # alert when system CPU stays above this for three minutes
 # quota_pct = 95                 # alert when a quota is this full
 
 # One [[node]] per rakhsh daemon. A node on THIS host needs only its socket;
@@ -24,6 +24,7 @@ socket = "/run/rakhsh.sock"
 # unit = "rakhsh"                # systemd unit for Logs + Restart/Stop/Start
 # config_path = "/etc/rakhsh.toml"   # for config backups
 # restart_at = "04:30"          # daily local time to auto-restart this node
+# on_demand = true              # the far end only connects now and then (a phone), so no lanes up is not an alert
 
 # [[node]]
 # name = "asia-entry"
