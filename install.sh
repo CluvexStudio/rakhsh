@@ -11,7 +11,7 @@
 # Binaries: found if already present (installed, next to this script, or a local
 # cargo build under target/), otherwise downloaded from the GitHub release.
 # Override with  RAKHSH_BIN=/path  /  RAKHSH_CONTROL_BIN=/path,
-# or point elsewhere with  RAKHSH_REPO=owner/repo  RAKHSH_VERSION=v0.1.0
+# or point elsewhere with  RAKHSH_REPO=owner/repo  RAKHSH_VERSION=v0.2.0
 set -u
 
 GH_REPO="${RAKHSH_REPO:-CluvexStudio/rakhsh}"
@@ -693,7 +693,7 @@ case "${1:-}" in
     printf "  ${B}environment${R}\n\n"
     printf "    RAKHSH_BIN= / RAKHSH_CONTROL_BIN=  use these binaries\n"
     printf "    RAKHSH_REPO=owner/repo             download from another repository\n"
-    printf "    RAKHSH_VERSION=v0.1.0              pin a release (default: latest)\n\n"
+    printf "    RAKHSH_VERSION=v0.2.0              pin a release (default: latest)\n\n"
     exit 0;;
   --join)
     ensure_bin
