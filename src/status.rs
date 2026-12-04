@@ -15,6 +15,21 @@ pub fn get() -> Option<&'static Arc<Metrics>> {
     METRICS.get()
 }
 
+pub fn lane_gauge(id: u64, label: &str) -> Option<LaneGauge> {
+    get().map(|m| m.lane_gauge(id, label))
+}
+
+pub struct LaneGauge {
+    metrics: Arc<Metrics>,
+    id: u64,
+}
+
+impl Drop for LaneGauge {
+    fn drop(&mut self) {
+        self.metrics.lane_down(self.id);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn default_socket() -> String {
     "/run/rakhsh.sock".to_string()
@@ -219,6 +234,14 @@ impl Metrics {
     pub fn lane_down(&self, id: u64) {
         self.lanes_up.fetch_sub(1, Relaxed);
         self.lanes.lock().unwrap().remove(&id);
+    }
+
+    pub fn lane_gauge(self: &Arc<Self>, id: u64, label: &str) -> LaneGauge {
+        self.lane_up(id, label);
+        LaneGauge {
+            metrics: self.clone(),
+            id,
+        }
     }
 
     pub fn ping_sent(&self, id: u64) {

@@ -117,14 +117,8 @@ pub async fn run(cfg: Config) -> Result<()> {
         Arc::new(move |lane_id, peer, carrier, tx, rx, enc| {
             let (pool, l3) = (pool.clone(), l3.clone());
             Box::pin(async move {
-                if let Some(m) = crate::status::get() {
-                    m.lane_up(lane_id, &carrier);
-                }
-                let r = serve_entry_lane(tx, rx, enc, (lane_id, peer), &pool, &l3, hb).await;
-                if let Some(m) = crate::status::get() {
-                    m.lane_down(lane_id);
-                }
-                r
+                let _lane = crate::status::lane_gauge(lane_id, &carrier);
+                serve_entry_lane(tx, rx, enc, (lane_id, peer), &pool, &l3, hb).await
             })
         })
     };

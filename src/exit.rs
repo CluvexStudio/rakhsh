@@ -85,9 +85,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         Arc::new(move |lane_id, peer, carrier, tx, rx, enc| {
             let (l3, hub, gauge) = (l3.clone(), hub.clone(), stream_gauge.clone());
             Box::pin(async move {
-                if let Some(m) = crate::status::get() {
-                    m.lane_up(lane_id, &carrier);
-                }
+                let _lane = crate::status::lane_gauge(lane_id, &carrier);
                 let ctx = ExitCtx {
                     enc,
                     l3: l3.clone(),
@@ -95,11 +93,7 @@ pub async fn run(cfg: Config) -> Result<()> {
                     hb,
                     stream_gauge: gauge,
                 };
-                let r = serve_exit_lane(tx, rx, lane_id, peer, ctx).await;
-                if let Some(m) = crate::status::get() {
-                    m.lane_down(lane_id);
-                }
-                r
+                serve_exit_lane(tx, rx, lane_id, peer, ctx).await
             })
         })
     };

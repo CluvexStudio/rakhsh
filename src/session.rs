@@ -1,7 +1,8 @@
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Semaphore};
@@ -15,6 +16,7 @@ pub const WINDOW: usize = 16 * 1024 * 1024;
 
 const UP_READ: usize = 64 * 1024;
 const DOWN_COALESCE: usize = 256 * 1024;
+const HALF_CLOSE_LINGER: Duration = Duration::from_secs(60);
 
 pub(crate) async fn write_all_chunks(
     wr: &mut tokio::net::tcp::OwnedWriteHalf,
@@ -140,8 +142,31 @@ pub async fn run_stream(
     sock: TcpStream,
     id: u32,
     out_tx: mpsc::Sender<Vec<u8>>,
+    in_rx: mpsc::UnboundedReceiver<Bytes>,
+    ctx: StreamCtx,
+) {
+    run_stream_for(sock, id, out_tx, in_rx, ctx, HALF_CLOSE_LINGER).await;
+}
+
+async fn quiet_for(moved: &AtomicU64, window: Duration) {
+    let mut seen = moved.load(Ordering::Relaxed);
+    loop {
+        tokio::time::sleep(window).await;
+        let now = moved.load(Ordering::Relaxed);
+        if now == seen {
+            return;
+        }
+        seen = now;
+    }
+}
+
+async fn run_stream_for(
+    sock: TcpStream,
+    id: u32,
+    out_tx: mpsc::Sender<Vec<u8>>,
     mut in_rx: mpsc::UnboundedReceiver<Bytes>,
     ctx: StreamCtx,
+    linger: Duration,
 ) {
     let StreamCtx {
         streams,
@@ -151,9 +176,11 @@ pub async fn run_stream(
     } = ctx;
     let _ = sock.set_nodelay(true);
     let (mut rd, mut wr) = sock.into_split();
+    let moved = Arc::new(AtomicU64::new(0));
 
     let up_tx = out_tx.clone();
     let up_meter = meter.clone();
+    let up_moved = moved.clone();
     let mut uplink = tokio::spawn(async move {
         let mut buf = vec![0u8; UP_READ];
         loop {
@@ -164,6 +191,7 @@ pub async fn run_stream(
                 Err(_) => return false,
                 Ok(n) => n,
             };
+            up_moved.fetch_add(n as u64, Ordering::Relaxed);
             if let Some(m) = &up_meter {
                 if !m.up(n).await {
                     return false;
@@ -182,6 +210,7 @@ pub async fn run_stream(
     });
 
     let cr_tx = out_tx.clone();
+    let down_moved = moved.clone();
     let mut downlink = tokio::spawn(async move {
         let mut batch: Vec<Bytes> = Vec::new();
         while let Some(first) = in_rx.recv().await {
@@ -214,6 +243,7 @@ pub async fn run_stream(
             if write_all_chunks(&mut wr, &batch).await.is_err() {
                 return false;
             }
+            down_moved.fetch_add(total as u64, Ordering::Relaxed);
             let _ = cr_tx.send(wire::credit(id, total as u32)).await;
             if fin {
                 let _ = wr.shutdown().await;
@@ -225,6 +255,8 @@ pub async fn run_stream(
     });
 
     let (mut up_done, mut down_done) = (false, false);
+    let quiet = quiet_for(&moved, linger);
+    tokio::pin!(quiet);
     while !(up_done && down_done) {
         tokio::select! {
             r = &mut uplink, if !up_done => {
@@ -233,6 +265,7 @@ pub async fn run_stream(
             r = &mut downlink, if !down_done => {
                 if r.unwrap_or(false) { down_done = true } else { break }
             }
+            _ = &mut quiet, if up_done || down_done => break,
         }
     }
     uplink.abort();
