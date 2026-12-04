@@ -62,7 +62,7 @@ banner(){
 }
 
 ask(){ # ask "prompt" default varname
-  local v; read -rp "  ${CYN}${EDGE}${R} $1 [$2]: " v; printf -v "$3" '%s' "${v:-$2}"
+  local v r; read -rp "  ${CYN}${EDGE}${R} $1 [$2]: " v; r=$?; printf -v "$3" '%s' "${v:-$2}"; return $r
 }
 yesno(){ # yesno "prompt" y|n  -> 0 = yes
   local v; read -rp "  ${CYN}${EDGE}${R} $1 [$2]: " v; v=${v:-$2}
@@ -281,6 +281,16 @@ build_iran_list(){
 }
 
 # ─────────────────────────────── actions ─────────────────────────────
+carrier_ok(){ # carrier_ok <carrier>  — can this rakhsh build make a valid pair of configs for it?
+  local c=$1 addr=192.0.2.1:7000 pip=192.0.2.2 out extra=()
+  [ "$c" = shabdiz-gre6 ] && { addr="[2001:db8::1]:7000"; pip=2001:db8::2; }
+  case "$c" in shabdiz-*) extra=(--forward 127.0.0.1:51820=127.0.0.1:51820/udp);; esac
+  out=$("$BIN" init --tunnel-addr "$addr" --carrier "$c" --peer-ip "$pip" ${extra[@]+"${extra[@]}"} 2>/dev/null) || return 1
+  rm -f "$TMPD/ok_e.toml" "$TMPD/ok_x.toml"
+  awk -v d="$TMPD" '/^########## entry/{s="e";next} /^########## exit/{s="x";next} s{print > (d "/ok_" s ".toml")}' <<<"$out"
+  "$BIN" check -c "$TMPD/ok_e.toml" >/dev/null 2>&1 && "$BIN" check -c "$TMPD/ok_x.toml" >/dev/null 2>&1
+}
+
 create_tunnel(){
   banner
   printf "  ${B}Create a new tunnel${R}  ${GRY}(run this on the server the other side will reach)${R}\n\n"
@@ -291,29 +301,55 @@ create_tunnel(){
     cp "$CFG" "$CFG.bak"
   fi
 
-  local role other_role carrier sni="" dir="" direct=0 addr lanes x c m e enc links_in
+  local role other_role carrier sni="" dir="" direct=0 addr lanes x c m e enc links_in measure=0
   printf "\n  This server is the…\n"
   printf "    ${CYN}1${R}) ${B}entry${R}   ${GRY}(inside Iran — users connect here)${R}\n"
   printf "    ${CYN}2${R}) ${B}exit${R}    ${GRY}(abroad — reaches the open internet)${R}\n"
   ask "choice" 1 x
   if [ "$x" = 2 ]; then role="exit"; other_role="entry"; else role="entry"; other_role="exit"; fi
 
-  printf "\n  Carrier (how bytes cross the border):\n"
-  printf "    ${CYN}1${R}) ${B}wss${R}    ${GRY}camouflaged HTTPS/WebSocket — probe-resistant ${GRN}(recommended)${R}\n"
-  printf "    ${CYN}2${R}) ${B}quicv2${R} ${GRY}real QUIC v2 (passes the Iran filter)${R}\n"
-  printf "    ${CYN}3${R}) ${B}tls${R}    ${GRY}plain TLS camouflage${R}\n"
-  printf "    ${CYN}4${R}) ${B}kcp${R}    ${GRY}UDP ARQ for lossy links${R}\n"
-  printf "    ${CYN}5${R}) ${B}tcp${R}    ${GRY}plain (fastest, no camouflage)${R}\n"
-  ask "choice" 1 c
-  case "$c" in 2) carrier=quicv2;; 3) carrier=tls;; 4) carrier=kcp;; 5) carrier=tcp;; *) carrier=wss;; esac
+  local ALL_CARRIERS="tcp tls ws wss quic quicv2 kcp faketcp l2tcp icmp \
+shabdiz-udp shabdiz-tcp shabdiz-gre shabdiz-gre6 shabdiz-ipip shabdiz-6to4 \
+shabdiz-etherip shabdiz-l2tp shabdiz-mpls shabdiz-esp shabdiz-l2 shabdiz-braid"
+  while :; do
+    measure=0
+    printf "\n  Carrier (how bytes cross the border):\n"
+    printf "    ${CYN}1${R}) ${B}wss${R}    ${GRY}camouflaged HTTPS/WebSocket — probe-resistant ${GRN}(recommended)${R}\n"
+    printf "    ${CYN}2${R}) ${B}quicv2${R} ${GRY}real QUIC v2 (passes the Iran filter)${R}\n"
+    printf "    ${CYN}3${R}) ${B}tls${R}    ${GRY}plain TLS camouflage${R}\n"
+    printf "    ${CYN}4${R}) ${B}kcp${R}    ${GRY}UDP ARQ for lossy links${R}\n"
+    printf "    ${CYN}5${R}) ${B}tcp${R}    ${GRY}plain (fastest, no camouflage)${R}\n"
+    printf "    ${CYN}6${R}) ${B}measure${R} ${GRY}test every carrier between the two servers, keep the best and the rest as fallbacks${R}\n"
+    printf "    ${CYN}7${R}) ${B}more…${R}  ${GRY}the full roster — QUIC, ws, raw (faketcp/l2tcp/icmp), shabdiz datagram incl. braid${R}\n"
+    ask "choice" 1 c
+    if [ "$c" = 7 ]; then
+      printf "\n  Full roster — type the exact name:\n"
+      printf "    ${B}stream${R}  ${GRY}(no root)${R}  tcp  tls  ws  wss  quic  quicv2  kcp\n"
+      printf "    ${B}raw${R}     ${GRY}(root)${R}     faketcp  l2tcp  icmp\n"
+      printf "    ${B}shabdiz${R} ${GRY}(socket)${R}   shabdiz-udp  shabdiz-tcp\n"
+      printf "    ${B}shabdiz${R} ${GRY}(root)${R}     shabdiz-gre  shabdiz-gre6  shabdiz-ipip  shabdiz-6to4\n"
+      printf "                        shabdiz-etherip  shabdiz-l2tp  shabdiz-mpls  shabdiz-esp\n"
+      printf "                        shabdiz-l2  ${GRN}shabdiz-braid${R} ${GRY}(many doors at once)${R}\n"
+      while :; do
+        ask "carrier" shabdiz-braid carrier
+        case " $ALL_CARRIERS " in *" $carrier "*) break;; *) warn "unknown carrier: ${B}$carrier${R}";; esac
+      done
+    else
+      case "$c" in 2) carrier=quicv2;; 3) carrier=tls;; 4) carrier=kcp;; 5) carrier=tcp;; 6) carrier=wss; measure=1;; *) carrier=wss;; esac
+    fi
+    carrier_ok "$carrier" && break
+    warn "this rakhsh build cannot set up ${B}$carrier${R}: pick another carrier, or update rakhsh first"
+  done
   case "$carrier" in wss|tls|ws) ask "SNI / fake host" www.bing.com sni;; esac
 
-  printf "\n  Fallback carriers ${GRY}(optional: if the main carrier is blocked the tunnel moves to these by itself and back, see cluvexstudio.dev/rakhsh/docs/guide/links)${R}\n"
-  printf "    any of ${B}quicv2 kcp tcp tls wss${R}, space-separated; ${B}CARRIER:PORT${R} for its own port (a TCP carrier can't reuse the tunnel's TCP port).\n"
-  printf "    ${GRY}e.g.  quicv2 kcp${R}   — press Enter for none\n"
-  ask "fallbacks" "" links_in
   local link_args=() l
-  for l in $links_in; do link_args+=(--link "$l"); done
+  if [ "$measure" = 0 ]; then
+    printf "\n  Fallback carriers ${GRY}(optional: if the main carrier is blocked the tunnel moves to these by itself and back, see cluvexstudio.dev/rakhsh/docs/guide/links)${R}\n"
+    printf "    any of ${B}quicv2 kcp tcp tls wss${R}, space-separated; ${B}CARRIER:PORT${R} for its own port (a TCP carrier can't reuse the tunnel's TCP port).\n"
+    printf "    ${GRY}e.g.  quicv2 kcp${R}   — press Enter for none\n"
+    ask "fallbacks" "" links_in
+    for l in $links_in; do link_args+=(--link "$l"); done
+  fi
 
   printf "\n  Data protection ${GRY}(what the tunnel does to your bytes once connected — both ends get the same setting):${R}\n"
   printf "    ${CYN}1${R}) ${B}full${R}  ${GRY}AES-256-GCM on every byte ${GRN}(recommended)${R}\n"
@@ -335,32 +371,73 @@ create_tunnel(){
   [ "$m" = 2 ] && { direct=1; dir="--direct"; }
 
   local listen_role; [ "$direct" = 1 ] && listen_role="exit" || listen_role="entry"
-  local def_ip="1.2.3.4"; [ "$role" = "$listen_role" ] && def_ip="${PUBIP:-1.2.3.4}"
-  printf "\n  Public address of the ${B}${listen_role}${R} (what the other end dials):\n"
-  ask "address" "${def_ip}:7000" addr
-
-  printf "\n  Forwarded ports (blank to finish): ${B}listen=target${R}, e.g. 0.0.0.0:443=127.0.0.1:8443 — add ${B}/udp${R} for UDP.\n"
-  local fwd_args=() f
-  while :; do
-    read -rp "  ${CYN}${EDGE}${R} forward: " f; [ -z "$f" ] && break
-    fwd_args+=(--forward "$f")
-  done
-  [ ${#fwd_args[@]} -eq 0 ] && info "no forwards — fine if you only use the proxy core below"
-
-  printf "\n  ${B}Core${R} ${GRY}an optional SOCKS5+HTTP proxy on the entry. It can send Iranian sites straight out\n  of Iran and everything else through the tunnel.${R}\n"
-  local proxy_args=() plisten
-  if yesno "expose a proxy on the entry?" n; then
-    ask "proxy listen address (0.0.0.0:1080 shares it; a login is generated)" 127.0.0.1:1080 plisten
-    proxy_args=(--proxy "$plisten")
-    yesno "Iranian sites direct, everything else via the tunnel?" y && proxy_args+=(--split-iran)
+  local def_addr="1.2.3.4:7000"; [ "$role" = "$listen_role" ] && def_addr="${PUBIP:-1.2.3.4}:7000"
+  if [ "$carrier" = shabdiz-gre6 ]; then
+    def_addr=""
+    info "shabdiz-gre6 rides on IPv6: give IPv6 addresses, written like [2001:db8::1]:7000"
   fi
+  printf "\n  Public address of the ${B}${listen_role}${R} (what the other end dials):\n"
+  while :; do
+    ask "address" "$def_addr" addr || die "input ended before an address was given"
+    [ -n "$addr" ] && break
+  done
+
+  local peer_args=()
+  case "$carrier" in
+    faketcp|l2tcp|icmp|shabdiz-gre|shabdiz-gre6|shabdiz-ipip|shabdiz-6to4|shabdiz-etherip|shabdiz-l2tp|shabdiz-mpls|shabdiz-esp|shabdiz-l2|shabdiz-braid)
+      local dialer_role="entry"; [ "$listen_role" = entry ] && dialer_role="exit"
+      warn "carrier ${B}$carrier${R} crafts its own packets: both ends need ${B}root${R}, an open firewall for its protocol, and each end must know the other's public IP."
+      local pip pdef=""
+      [ "$role" = "$dialer_role" ] && [ "$carrier" != shabdiz-gre6 ] && pdef="${PUBIP:-}"
+      while :; do
+        ask "public IP of the ${B}${dialer_role}${R} (the side that dials out)" "$pdef" pip \
+          || die "input ended before the ${dialer_role}'s address was given"
+        [ -n "$pip" ] && break
+        warn "this carrier has no socket to learn the ${dialer_role}'s address from: it is needed"
+      done
+      peer_args=(--peer-ip "$pip")
+      ;;
+  esac
+
+  local fwd_args=() proxy_args=()
+  case "$carrier" in
+    shabdiz-*)
+      printf "\n  ${B}Carried service${R} ${GRY}a shabdiz carrier is a single UDP pipe — it forwards exactly one UDP service\n  (a WireGuard/OpenVPN/other UDP port). The proxy core and extra forwards don't apply.${R}\n"
+      local uf
+      while :; do
+        ask "UDP forward ${B}listen=target${R} (e.g. 0.0.0.0:51820=127.0.0.1:51820)" "" uf \
+          || die "input ended before a UDP forward was given"
+        [ -n "$uf" ] && break
+        warn "a shabdiz carrier needs one UDP forward to carry"
+      done
+      uf=${uf%/udp}; uf=${uf%/pp}
+      fwd_args=(--forward "${uf}/udp")
+      ;;
+    *)
+      printf "\n  Forwarded ports (blank to finish): ${B}listen=target${R}, e.g. 0.0.0.0:443=127.0.0.1:8443 — add ${B}/udp${R} for UDP.\n"
+      local f
+      while :; do
+        read -rp "  ${CYN}${EDGE}${R} forward: " f; [ -z "$f" ] && break
+        fwd_args+=(--forward "$f")
+      done
+      [ ${#fwd_args[@]} -eq 0 ] && info "no forwards — fine if you only use the proxy core below"
+
+      printf "\n  ${B}Core${R} ${GRY}an optional SOCKS5+HTTP proxy on the entry. It can send Iranian sites straight out\n  of Iran and everything else through the tunnel.${R}\n"
+      local plisten
+      if yesno "expose a proxy on the entry?" n; then
+        ask "proxy listen address (0.0.0.0:1080 shares it; a login is generated)" 127.0.0.1:1080 plisten
+        proxy_args=(--proxy "$plisten")
+        yesno "Iranian sites direct, everything else via the tunnel?" y && proxy_args+=(--split-iran)
+      fi
+      ;;
+  esac
 
   ask "parallel lanes" 4 lanes
 
   printf "\n"
   local init_out
   init_out=$("$BIN" init --tunnel-addr "$addr" --carrier "$carrier" ${sni:+--sni "$sni"} $dir --lanes "$lanes" --encryption "$enc" ${link_args[@]+"${link_args[@]}"} ${resume_args[@]+"${resume_args[@]}"} \
-      ${fwd_args[@]+"${fwd_args[@]}"} ${proxy_args[@]+"${proxy_args[@]}"} 2>"$TMPD/err") \
+      ${peer_args[@]+"${peer_args[@]}"} ${fwd_args[@]+"${fwd_args[@]}"} ${proxy_args[@]+"${proxy_args[@]}"} 2>"$TMPD/err") \
     || { sed 's/^/      /' "$TMPD/err"; die "rakhsh init failed"; }
   ok "generated a matched key pair + token"
 
@@ -373,8 +450,13 @@ create_tunnel(){
   cp "$mine" "$CFG"; chmod 600 "$CFG"
   ok "wrote this server's config → $CFG  (role=${B}$role${R}, carrier=${B}$carrier${R}, encryption=${B}$enc${R})"
   step "validating the config" "$BIN" check -c "$CFG" || die "generated config failed validation"
+  step "validating the ${other_role}'s config" "$BIN" check -c "$other" || die "the config for the ${other_role} failed validation"
 
   grep -q 'rule_file' "$CFG" && build_iran_list
+  if [ "$measure" = 1 ]; then
+    measure_setup "$other" "$other_role" "${addr##*:}"
+    return
+  fi
   step "installing systemd service (rakhsh.service)" "$BIN" install -c "$CFG" --name rakhsh
 
   local link; link="${LINK_PREFIX}$(base64 -w0 < "$other" 2>/dev/null || base64 < "$other" | tr -d '\n')"
@@ -392,12 +474,44 @@ create_tunnel(){
   rule
 }
 
+run_doctor(){ # run_doctor <control-port> <seconds to wait for the other server>
+  local port=$1 wait=$2 peer
+  peer=$(grep -oP '^tunnel_connect *= *"\K[^"]+' "$CFG" || true)
+  if [ -n "$peer" ]; then
+    printf "\n  ${B}Measuring the path${R} ${GRY}(waiting up to %ss for the other server)${R}\n\n" "$wait"
+    "$BIN" doctor -c "$CFG" --peer "${peer%:*}" --port "$port" --deploy --wait "$wait" \
+      || die "the measured setup did not finish"
+  else
+    printf "\n  ${B}Waiting for the other server to measure the path${R} ${GRY}(up to %ss)${R}\n\n" "$wait"
+    timeout "$wait" "$BIN" doctor -c "$CFG" --serve --once --deploy --port "$port" \
+      || die "the measured setup did not finish"
+  fi
+  ok "the tunnel runs on the measured carriers"
+}
+
+measure_setup(){ # measure_setup <other-config> <other-role> <control-port>
+  local other=$1 other_role=$2 port=$3 link
+  link="${LINK_PREFIX}$(base64 -w0 < "$other" 2>/dev/null || base64 < "$other" | tr -d '\n')#doctor=${port}"
+  rm -f "$TMPD/rk_e.toml" "$TMPD/rk_x.toml"
+  printf "\n"; rule
+  printf "\n  Now set up the ${B}${other_role}${R} server. Paste this one line into it:\n\n"
+  printf "  ${YEL}bash <(curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh) --join '%s'${R}\n\n" "$GH_REPO" "$link"
+  info "the link carries the other end's keys + settings — treat it like a password."
+  info "the two servers then measure every carrier between them and keep the best; the server that accepts the tunnel needs TCP and UDP ports ${port}-$((port + 7)) open."
+  rule
+  run_doctor "$port" 900
+  proxy_info "$CFG"
+}
+
 join_link(){ # join_link [link]
   banner
   printf "  ${B}Join with a setup link${R}\n\n"
   local link="${1:-}"
   [ -z "$link" ] && read -rp "  ${CYN}${EDGE}${R} paste rakhsh:// link: " link
   [ -z "$link" ] && die "no link"
+  local measure_port=""
+  case "$link" in *'#doctor='*) measure_port="${link##*#doctor=}"; link="${link%%#doctor=*}";; esac
+  case "$measure_port" in *[!0-9]*) die "bad link (the measure port is not a number)";; esac
   local b64="${link#${LINK_PREFIX}}"
   local cfg; cfg=$(printf '%s' "$b64" | base64 -d 2>/dev/null) || die "bad link (base64 decode failed)"
   printf '%s' "$cfg" | grep -q 'role *=' || die "bad link (not a rakhsh config)"
@@ -411,6 +525,12 @@ join_link(){ # join_link [link]
   ok "decoded config → $CFG (role=${B}$role${R})"
   step "validating the config" "$BIN" check -c "$CFG" || die "link config failed validation"
   grep -q 'rule_file' "$CFG" && build_iran_list
+  if [ -n "$measure_port" ]; then
+    run_doctor "$measure_port" 180
+    proxy_info "$CFG"
+    printf "\n  ${GRN}${B}Joined.${R} Both ends run on the measured carriers.\n"
+    return
+  fi
   step "installing systemd service (rakhsh.service)" "$BIN" install -c "$CFG" --name rakhsh
   proxy_info "$CFG"
   printf "\n  ${GRN}${B}Joined.${R} Both ends should now connect.\n"
