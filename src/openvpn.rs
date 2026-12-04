@@ -23,6 +23,7 @@ const ESP_CARRIED: usize = 1437;
 const TAGGED_CARRIED: usize = 1437;
 const L2_CARRIED: usize = 1405;
 const UDP_CARRIED: usize = 1437;
+const BRAID_CARRIED: usize = 1403;
 const TCP_CARRIED: usize = 1365;
 const SESSION_CARRIED: usize = 1380;
 
@@ -309,6 +310,7 @@ pub fn carried_payload(carrier: &str) -> Option<usize> {
             Some(TAGGED_CARRIED)
         }
         "shabdiz-l2" => Some(L2_CARRIED),
+        "shabdiz-braid" => Some(BRAID_CARRIED),
         "shabdiz-udp" => Some(UDP_CARRIED),
         "shabdiz-tcp" => Some(TCP_CARRIED),
         _ => None,

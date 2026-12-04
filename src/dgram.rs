@@ -8,8 +8,9 @@ use std::sync::Mutex;
 use tokio::net::UdpSocket;
 use tracing::{info, warn};
 
+use shabdiz::carrier::braid::{self, Braid};
 #[cfg(target_os = "linux")]
-use shabdiz::carrier::{esp, gre, l2, tagged};
+use shabdiz::carrier::{esp, gre, l2, l4, sctp, tagged};
 use shabdiz::carrier::{tcp::Tcp, udp::Udp, Carrier};
 use shabdiz::handshake;
 use shabdiz::session::{self, Handle, Role};
@@ -27,9 +28,12 @@ enum Kind {
     Esp,
     Tagged,
     L2,
+    Braid,
     Udp,
     Tcp,
 }
+
+const BRAID_GEN: usize = 24;
 
 struct Tagged {
     proto: libc::c_int,
@@ -91,6 +95,7 @@ fn kind_of(carrier: &str) -> Option<Kind> {
         "shabdiz-gre6" => Some(Kind::Gre6),
         "shabdiz-esp" => Some(Kind::Esp),
         "shabdiz-l2" => Some(Kind::L2),
+        "shabdiz-braid" => Some(Kind::Braid),
         "shabdiz-udp" => Some(Kind::Udp),
         "shabdiz-tcp" => Some(Kind::Tcp),
         _ if tagged_spec(carrier).is_some() => Some(Kind::Tagged),
@@ -266,6 +271,26 @@ pub fn describe(cfg: &Config) -> Vec<String> {
             );
         }
     }
+    if kind == Kind::Braid {
+        out.push(
+            "  the multi-door carrier: it sprays an erasure-coded stream over three raw IP \
+             protocols at once (SCTP 132, DCCP 33, UDP-Lite 136). A door the filter closes \
+             costs no interruption: the coding fills the gap and the weighting moves traffic to \
+             the doors that still pass."
+                .to_string(),
+        );
+        out.push(
+            "  needs root (CAP_NET_RAW) on both ends, and has no ports, so both ends need a public \
+             address: braid cannot cross NAT. Keep the sctp and dccp kernel modules unloaded so \
+             the stack does not take the raw packets. Either end may open the flow."
+                .to_string(),
+        );
+        if cfg.peer_ip.is_none() && cfg.tunnel_connect.is_none() {
+            out.push(
+                "  ERROR: set peer_ip (or tunnel_connect) so this end knows where to send".into(),
+            );
+        }
+    }
     match one_udp_forward(cfg) {
         Ok((l, t)) => out.push(format!("  carries udp {l} -> {t}")),
         Err(e) => out.push(format!("  ERROR: {e}")),
@@ -336,7 +361,10 @@ pub fn validate(cfg: &Config) -> Result<()> {
         return Ok(());
     };
     one_udp_forward(cfg)?;
-    if matches!(kind, Kind::Gre | Kind::Esp | Kind::Tagged | Kind::L2) {
+    if matches!(
+        kind,
+        Kind::Gre | Kind::Esp | Kind::Tagged | Kind::L2 | Kind::Braid
+    ) {
         peer_host(cfg, cfg.carrier.as_deref().unwrap_or("shabdiz"))?;
     }
     if kind == Kind::Gre6 {
@@ -665,11 +693,78 @@ async fn build_carrier_inner(cfg: &Config, kind: Kind, dialer: bool) -> Result<A
                     .context("opening the layer-2 carrier (needs root)")?,
             ))
         }
+        #[cfg(target_os = "linux")]
+        Kind::Braid => {
+            let peer_ip = peer_addr(cfg, "shabdiz-braid").await?;
+            let local_ip = crate::craft::local_src_ip(peer_ip)?;
+            let token = cfg.token.as_bytes();
+            let ends = l4::Peer::V4(local_ip, peer_ip);
+            let mut doors: Vec<braid::Door> = Vec::new();
+            let mut skipped: Vec<&'static str> = Vec::new();
+            let mut add =
+                |doors: &mut Vec<braid::Door>,
+                 name: &'static str,
+                 opened: std::io::Result<Arc<dyn Carrier>>| match opened {
+                    Ok(c) => doors.push(braid::Door { carrier: c, name }),
+                    Err(e) => {
+                        warn!("braid: the {name} door did not open, carrying on without it: {e:#}");
+                        skipped.push(name);
+                    }
+                };
+            add(
+                &mut doors,
+                "sctp",
+                sctp::open(peer_ip, sctp::ident(token, dialer), sctp::path_mtu(1500))
+                    .map(|c| Arc::new(c) as Arc<dyn Carrier>),
+            );
+            add(
+                &mut doors,
+                "dccp",
+                l4::open_dccp(
+                    peer_ip,
+                    l4::ports(token, "shabdiz-dccp-v1", 33, ends, dialer),
+                    l4::dccp_path_mtu(1500),
+                )
+                .map(|c| Arc::new(c) as Arc<dyn Carrier>),
+            );
+            add(
+                &mut doors,
+                "udplite",
+                l4::open_udplite(
+                    peer_ip,
+                    l4::ports(token, "shabdiz-udplite-v1", 136, ends, dialer),
+                    l4::udplite_path_mtu(1500),
+                )
+                .map(|c| Arc::new(c) as Arc<dyn Carrier>),
+            );
+            if doors.len() < 2 {
+                bail!(
+                    "shabdiz-braid needs at least two doors but only {} opened (skipped: {}); \
+                     the doors need CAP_NET_RAW",
+                    doors.len(),
+                    skipped.join(", ")
+                );
+            }
+            let names: Vec<&str> = doors.iter().map(|d| d.name).collect();
+            info!(
+                "shabdiz-braid: {} doors to {peer_ip} up ({}){}, erasure-coded and self-weighting",
+                doors.len(),
+                names.join(", "),
+                if skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(", skipped {}", skipped.join(", "))
+                }
+            );
+            Ok(Braid::new(doors, BRAID_GEN))
+        }
         #[cfg(not(target_os = "linux"))]
-        Kind::Gre | Kind::Gre6 | Kind::Esp | Kind::Tagged | Kind::L2 => anyhow::bail!(
-            "this shabdiz raw carrier needs Linux raw sockets; use shabdiz-udp, shabdiz-tcp, \
+        Kind::Gre | Kind::Gre6 | Kind::Esp | Kind::Tagged | Kind::L2 | Kind::Braid => {
+            anyhow::bail!(
+                "this shabdiz raw carrier needs Linux raw sockets; use shabdiz-udp, shabdiz-tcp, \
              or a stream carrier (quic, wss, tls) on this platform"
-        ),
+            )
+        }
     }
 }
 
@@ -948,7 +1043,7 @@ fn strip_port6(addr: &str) -> &str {
     if addr.parse::<std::net::Ipv6Addr>().is_ok() {
         return addr;
     }
-    addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr)
+    addr.rsplit_once(':').map_or(addr, |(h, _)| h)
 }
 
 #[cfg(target_os = "linux")]
