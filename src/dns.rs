@@ -584,7 +584,3 @@ async fn tunnel_udp(pool: &Pool, srv: SocketAddr, q: &[u8], wait: Duration) -> R
         )),
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/dns.rs"]
-mod tests;

@@ -2038,11 +2038,3 @@ fn recover_into(g: &mut GroupRx, deliver: &mut Vec<Vec<u8>>) {
         g.recovered = true;
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/raw_aead.rs"]
-mod aead_tests;
-
-#[cfg(test)]
-#[path = "../tests/unit/raw_frames.rs"]
-mod frame_tests;

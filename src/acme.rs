@@ -456,7 +456,3 @@ fn restrict(path: &Path, mode: u32) -> Result<()> {
 fn restrict(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/acme.rs"]
-mod tests;

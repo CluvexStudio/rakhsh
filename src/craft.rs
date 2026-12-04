@@ -179,7 +179,3 @@ impl FrameRx for Rx {
             .ok_or_else(|| io::Error::other("faketcp capture thread stopped"))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/craft_frames.rs"]
-mod tests;

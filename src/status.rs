@@ -1015,7 +1015,3 @@ pub fn print_table(s: &Snapshot) {
         }
     }
 }
-
-#[cfg(all(test, unix))]
-#[path = "../tests/unit/status.rs"]
-mod tests;

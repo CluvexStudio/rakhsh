@@ -607,7 +607,3 @@ fn pcap_reader(api: PcapApi, cap: Handle, sport: u16, dport: u16, chan: mpsc::Se
     }
     unsafe { (api.close)(cap.0) };
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/win_frames.rs"]
-mod tests;

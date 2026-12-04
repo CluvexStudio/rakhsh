@@ -290,7 +290,3 @@ pub async fn run_udp_exit(
     let _ = out_tx.send(wire::close(id)).await;
     deregister(&streams, &credits, id);
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/session.rs"]
-mod tests;

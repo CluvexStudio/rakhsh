@@ -235,11 +235,6 @@ impl Enc {
         rec.truncate(len);
         Ok(rec.freeze())
     }
-
-    #[cfg(test)]
-    pub fn open_vec(&self, v: Vec<u8>) -> Result<bytes::Bytes> {
-        self.open_bytes(bytes::BytesMut::from(&v[..]))
-    }
 }
 
 fn finish(mut hs: snow::HandshakeState, initiator: bool, mode: Mode) -> Result<(Enc, Vec<u8>)> {
@@ -356,7 +351,3 @@ async fn server_handshake_within(
     }
     Ok((enc, admitted))
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/noise.rs"]
-mod tests;

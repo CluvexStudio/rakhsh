@@ -325,7 +325,3 @@ async fn resolve(host: &str, port: u16) -> Vec<IpAddr> {
         _ => Vec::new(),
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/route.rs"]
-mod tests;

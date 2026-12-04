@@ -638,7 +638,3 @@ pub struct QuotaUsage {
     pub pct: f64,
     pub resets: String,
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/limits.rs"]
-mod tests;

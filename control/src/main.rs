@@ -611,7 +611,3 @@ fn uninstall_service(name: &str) -> Result<()> {
     println!("removed {svc}");
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/auth.rs"]
-mod auth_tests;

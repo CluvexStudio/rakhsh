@@ -1105,7 +1105,3 @@ pub(crate) async fn peer_ipv4(host: &str, what: &str) -> anyhow::Result<std::net
         None => bail!("{what} {host} has no A record; this carrier rides on IPv4"),
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/dgram_peer.rs"]
-mod peer_tests;

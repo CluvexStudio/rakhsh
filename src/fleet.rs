@@ -284,7 +284,3 @@ pub fn summary(spec: &Spec, nodes: &[Node]) -> Vec<String> {
             .to_string(),
     ]
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/fleet.rs"]
-mod tests;

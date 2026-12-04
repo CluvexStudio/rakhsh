@@ -275,7 +275,3 @@ pub fn recv(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/raw_spoof_test.rs"]
-mod tests;

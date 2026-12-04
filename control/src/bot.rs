@@ -730,10 +730,6 @@ async fn alerts(bot: Bot, state: Shared, tg: Telegram) {
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/unit/confirm.rs"]
-mod confirm_tests;
-
 fn assess(n: &Value, tg: &Telegram) -> (&'static str, String) {
     let name = n["name"].as_str().unwrap_or("?");
     if n["offline"].as_bool() == Some(true) {

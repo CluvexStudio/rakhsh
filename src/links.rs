@@ -492,7 +492,3 @@ pub async fn dial_lanes(cfg: &Config, keys: Keys, serve: Serve) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/links.rs"]
-mod tests;

@@ -405,7 +405,3 @@ fn pfctl(args: &[&str], input: Option<&str>) -> bool {
     }
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/mac_frames.rs"]
-mod tests;

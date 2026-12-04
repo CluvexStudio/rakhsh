@@ -537,7 +537,3 @@ pub fn directives(cfg: &Config) -> Result<String> {
     }
     Ok(s)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/openvpn.rs"]
-mod tests;

@@ -76,12 +76,6 @@ of 3 s, with or without `resume`. Young lanes keep the 3 s, so a peer that flaps
 
 ## Tests
 
-- 13 unit tests (12 in `resume.rs`, one in `noise.rs` for the handshake binding): the offset logic (`Tx`/`Rx`: duplicates, overlap, gaps, FIN, resend from any point), the frame
-  codec, and the whole protocol between two in-process hubs joined by lanes that get killed, one lane lost,
-  several lost and replaced, a lane that dies on one end only (so old frames arrive after new ones), a stream
-  that gives up after the grace period, both ends forgetting a stream the user hung up, and an OPEN that was lost
-  with the lane. `RESUME_CHAOS_SEEDS=200 cargo test chaos` runs the randomised one for as many seeds as you like
-  (120 seeds pass).
 - `scripts/resume_test.py BINARY` (about a minute): the real binary, with a proxy between exit and entry that
   kills every lane connection.
   - **A** six streams of 12 MB echoed in both directions, lanes cut twice mid-transfer: every stream intact

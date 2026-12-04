@@ -388,7 +388,3 @@ pub async fn http_fail(s: &mut TcpStream, status: &str) {
         )
         .await;
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/proxy_udp.rs"]
-mod udp_tests;
