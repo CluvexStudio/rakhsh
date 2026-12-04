@@ -1,6 +1,6 @@
 use crate::{
-    config, dgram, doctor, engine, entry, exit, fleet, l3, limits, links, noise, openvpn, raw,
-    resume, status, xui,
+    config, deploy, dgram, doctor, engine, entry, exit, fleet, l3, limits, links, noise, openvpn,
+    raw, resume, status, xui,
 };
 use anyhow::{bail, Context, Result};
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -133,7 +133,7 @@ enum Cmd {
         peer: Option<String>,
         #[arg(long, default_value_t = doctor::PORT)]
         port: u16,
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, default_value_t = 5)]
         seconds: u64,
         #[arg(long = "carrier")]
         carriers: Vec<String>,
@@ -141,6 +141,14 @@ enum Cmd {
         protocols: bool,
         #[arg(short, long)]
         out: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        deploy: bool,
+        #[arg(long, default_value = "rakhsh")]
+        service: String,
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
     },
     Quota {
         #[arg(short, long)]
@@ -438,19 +446,68 @@ pub async fn run() -> Result<()> {
             carriers,
             protocols,
             out,
+            deploy,
+            service,
+            once,
+            wait,
         } => {
             tidy_on_signal();
             let _tidy = Tidy;
             let cfg = config::Config::load(&config)?;
+            let target = deploy.then(|| deploy::Target {
+                path: config.clone(),
+                service: service.clone(),
+            });
+            if deploy {
+                deploy::guard(&cfg)?;
+            }
             match (serve, peer.as_deref()) {
-                (true, None) => doctor::serve(&cfg, port).await?,
+                (true, None) => {
+                    if deploy && links::dialing(&cfg) {
+                        bail!(
+                            "this end dials in the tunnel, so it drives the doctor: run \
+                             `rakhsh doctor --peer <the other end> --deploy` here, and \
+                             `--serve --deploy` on the other end"
+                        );
+                    }
+                    doctor::serve(
+                        &cfg,
+                        port,
+                        doctor::Serving {
+                            once,
+                            deploy: target,
+                        },
+                    )
+                    .await?
+                }
                 (false, Some(peer)) => {
                     let (host, control) = doctor::parse_peer(peer, port)?;
-                    let plan = doctor::Plan::new(&carriers, seconds, protocols)?;
-                    println!(
-                        "measuring {} carrier(s) against {host}, up to {}s each — about {}s in all",
-                        plan.carriers.len(),
+                    let plan = doctor::Plan::new(
+                        &carriers,
                         seconds,
+                        protocols,
+                        control,
+                        &doctor::held_ports(&cfg),
+                    )?;
+                    if deploy && !links::dialing(&cfg) {
+                        bail!(
+                            "this end accepts the tunnel's lanes, so the measurement must come \
+                             from the other end, the way the tunnel will cross the path: run \
+                             `rakhsh doctor --serve --deploy` here and `--peer` there"
+                        );
+                    }
+                    let mut session =
+                        doctor::connect(&cfg, &host, control, std::time::Duration::from_secs(wait))
+                            .await?;
+                    if deploy && !session.deploy_ok {
+                        bail!(
+                            "the far end was started without --deploy, so it would not take the \
+                             result; start it with `rakhsh doctor --serve --deploy`"
+                        );
+                    }
+                    println!(
+                        "measuring {} carrier(s) against {host}, {seconds}s each way, about {}s in all",
+                        plan.carriers.len(),
                         plan.budget().as_secs()
                     );
                     let needs = plan.privileged();
@@ -460,30 +517,60 @@ pub async fn run() -> Result<()> {
                             needs.join(", ")
                         );
                     }
-                    println!("{}", doctor::HEADER);
-                    let report = doctor::run(&cfg, &host, control, plan).await?;
+                    println!("{}", doctor::header());
+                    let report = session.measure(&cfg, &plan).await?;
                     let good = report.ordered();
                     println!();
-                    if good.is_empty() {
-                        println!("nothing held on this path");
-                    } else {
-                        println!(
-                            "{} of {} carrier(s) held; fastest was {} at {:.1} Mbit/s",
-                            good.len(),
-                            report.verdicts.len(),
-                            good[0].carrier,
-                            good[0].mbit
-                        );
+                    match good.first() {
+                        None => println!("nothing held on this path"),
+                        Some(best) => {
+                            let (to_entry, _) = best.toward(report.entry_here);
+                            let mut line = format!("best: {} on port {}", best.carrier, best.port);
+                            if let Some(p) = best.page(report.entry_here) {
+                                line.push_str(&format!(", a 4 MB page in about {p:.2} s"));
+                            }
+                            if let Some(m) = to_entry {
+                                line.push_str(&format!(", {m:.1} Mbit/s toward the entry"));
+                            }
+                            if let Some(ms) = best.ping() {
+                                line.push_str(&format!(", ping {}", doctor::millis(ms)));
+                            }
+                            println!("{line}");
+                            let rest: Vec<&str> =
+                                good.iter().skip(1).map(|v| v.carrier.as_str()).collect();
+                            if !rest.is_empty() {
+                                println!("then: {}", rest.join(", "));
+                            }
+                            println!(
+                                "page is the time to load 4 MB: six round trips at the slowest \
+                                 tenth of the pings, plus the bytes each way"
+                            );
+                        }
                     }
-                    let text = report.config(&host, control, links::dialing(&cfg));
-                    match out {
-                        Some(path) => {
-                            write_private(&path, &text)?;
-                            println!("wrote {} — the links in measured order", path.display());
+                    match target {
+                        Some(target) => {
+                            println!();
+                            println!("deploying the measured carriers to both ends");
+                            let done = session.deploy(&cfg, &target, &report).await;
+                            session.finish().await;
+                            done?;
                         }
                         None => {
-                            println!();
-                            print!("{text}");
+                            session.finish().await;
+                            let text = report.config(&cfg, &host, links::dialing(&cfg));
+                            match out {
+                                Some(path) => {
+                                    write_private(&path, &text)?;
+                                    println!(
+                                        "wrote {}, the links in measured order",
+                                        path.display()
+                                    );
+                                }
+                                None => {
+                                    println!();
+                                    print!("{text}");
+                                }
+                            }
                         }
                     }
                 }
@@ -684,8 +771,7 @@ fn init(args: &InitArgs) -> Result<()> {
     let v6_peer = tunnel_addr.trim_start().starts_with('[')
         || tunnel_addr
             .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(tunnel_addr)
+            .map_or(tunnel_addr, |(h, _)| h)
             .parse::<std::net::Ipv6Addr>()
             .is_ok();
     let any = if v6_peer { "[::]" } else { "0.0.0.0" };
@@ -1053,7 +1139,7 @@ fn build_rules(which: &str, output: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn install_service(config: &std::path::Path, name: &str) -> Result<()> {
+pub(crate) fn install_service(config: &std::path::Path, name: &str) -> Result<()> {
     use std::process::Command;
     let exe = std::env::current_exe().context("finding current executable")?;
     let cfg_abs = std::fs::canonicalize(config)
@@ -1158,7 +1244,7 @@ fn optimize(persist: bool) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn install_service(config: &std::path::Path, name: &str) -> Result<()> {
+pub(crate) fn install_service(config: &std::path::Path, name: &str) -> Result<()> {
     use std::process::Command;
     let exe = std::env::current_exe().context("finding current executable")?;
     let cfg_abs = std::fs::canonicalize(config)
@@ -1243,7 +1329,7 @@ fn optimize(persist: bool) -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn install_service(_config: &std::path::Path, _name: &str) -> Result<()> {
+pub(crate) fn install_service(_config: &std::path::Path, _name: &str) -> Result<()> {
     bail!("rakhsh has no service installer for this platform; run `rakhsh run -c <config>` under whatever supervisor it uses")
 }
 
@@ -1258,7 +1344,7 @@ fn optimize(_persist: bool) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn install_service(config: &std::path::Path, name: &str) -> Result<()> {
+pub(crate) fn install_service(config: &std::path::Path, name: &str) -> Result<()> {
     use std::process::Command;
     let exe = std::env::current_exe().context("finding current executable")?;
     let cfg_abs = std::fs::canonicalize(config)
@@ -1332,8 +1418,7 @@ fn optimize(persist: bool) -> Result<()> {
             .arg("-w")
             .arg(format!("{k}={v}"))
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .is_ok_and(|s| s.success())
         {
             applied += 1;
         }

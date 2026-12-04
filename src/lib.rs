@@ -5,6 +5,7 @@ pub mod cli;
 mod config;
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 mod craft;
+mod deploy;
 mod dgram;
 mod dns;
 mod doctor;
