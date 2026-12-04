@@ -211,6 +211,11 @@ decoy = true
 # bytes, so the server name does not arrive in one segment. Unset by default.
 # Read by the dialling side only.
 
+# tls_split = false
+# Cut the TLS ClientHello once, in the middle of the server name, so the name
+# arrives split across two TCP segments. Combines with tls_frag, which then cuts
+# the rest. Off by default. Read by the dialling side only.
+
 # edge_ip = "1.1.1.1:443"
 # Connect to this address, such as a CDN edge in front of the exit, while
 # still presenting `sni` as the server name. Read by the dialling side only.

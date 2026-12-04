@@ -288,8 +288,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n{}",
     fn httpdate_now() -> String {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs());
         const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
         const MON: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -414,6 +413,7 @@ enum Inner {
         acceptor: Option<TlsAcceptor>,
         connector: Option<TlsConnector>,
         frag: usize,
+        sni_split: bool,
     },
     Quic {
         sni: String,
@@ -498,8 +498,7 @@ impl Carrier {
             let v6 = |s: &str| {
                 let s = s.trim();
                 s.parse::<std::net::SocketAddr>()
-                    .map(|a| a.is_ipv6())
-                    .unwrap_or_else(|_| s.starts_with('['))
+                    .map_or_else(|_| s.starts_with('['), |a| a.is_ipv6())
             };
             cfg.tunnel_connect.as_deref().is_some_and(v6) || cfg.link.iter().any(|l| v6(&l.addr))
         }
@@ -577,6 +576,7 @@ impl Carrier {
                     acceptor,
                     connector,
                     frag: cfg.tls_frag.unwrap_or(0),
+                    sni_split: cfg.tls_split.unwrap_or(false),
                 }
             }
             "quic" | "quic-quinn" => {
@@ -615,6 +615,7 @@ impl Carrier {
                 tune,
                 connector,
                 frag,
+                sni_split,
                 ..
             } => {
                 let dial_to = edge_ip.clone().unwrap_or_else(|| addr.to_string());
@@ -630,9 +631,9 @@ impl Carrier {
                 let url = format!("ws://{sni}{ws_path}{q}");
                 match (tls, ws) {
                     (false, false) => Ok(split_bytes(tcp)),
-                    (true, false) => {
-                        Ok(split_bytes(tls_connect(connector, sni, tcp, *frag).await?))
-                    }
+                    (true, false) => Ok(split_bytes(
+                        tls_connect(connector, sni, tcp, *frag, *sni_split).await?,
+                    )),
                     (false, true) => {
                         let (w, _) = tokio_tungstenite::client_async_with_config(
                             &url,
@@ -643,7 +644,7 @@ impl Carrier {
                         Ok(split_ws(w))
                     }
                     (true, true) => {
-                        let s = tls_connect(connector, sni, tcp, *frag).await?;
+                        let s = tls_connect(connector, sni, tcp, *frag, *sni_split).await?;
                         let (w, _) =
                             tokio_tungstenite::client_async_with_config(&url, s, Some(ws_config()))
                                 .await?;
@@ -762,7 +763,7 @@ impl Carrier {
 }
 
 async fn raw_peer_ip(addr: &str) -> Result<Ipv4Addr> {
-    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
     crate::dgram::peer_ipv4(host, "the raw carrier's peer").await
 }
 
@@ -795,13 +796,49 @@ struct FragWriter<T> {
     inner: T,
     left: usize,
     piece: usize,
+    sni_split: bool,
 }
 
 impl<T> FragWriter<T> {
-    fn new(inner: T, piece: usize) -> Self {
+    fn new(inner: T, piece: usize, sni_split: bool) -> Self {
         let left = if piece == 0 { 0 } else { FRAG_BUDGET };
-        Self { inner, left, piece }
+        Self {
+            inner,
+            left,
+            piece,
+            sni_split,
+        }
     }
+}
+
+pub(crate) fn sni_split_at(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 43 || buf[0] != 0x16 || buf[5] != 0x01 {
+        return None;
+    }
+    let mut p = 5 + 4 + 2 + 32;
+    let sid = *buf.get(p)? as usize;
+    p += 1 + sid;
+    let cs = u16::from_be_bytes([*buf.get(p)?, *buf.get(p + 1)?]) as usize;
+    p += 2 + cs;
+    let comp = *buf.get(p)? as usize;
+    p += 1 + comp;
+    p += 2;
+    while p + 4 <= buf.len() {
+        let etype = u16::from_be_bytes([buf[p], buf[p + 1]]);
+        let elen = u16::from_be_bytes([buf[p + 2], buf[p + 3]]) as usize;
+        let body = p + 4;
+        if etype == 0 {
+            let q = body + 2;
+            let nlen = u16::from_be_bytes([*buf.get(q + 1)?, *buf.get(q + 2)?]) as usize;
+            let name_start = q + 3;
+            if nlen >= 2 && name_start + nlen <= buf.len() {
+                return Some(name_start + nlen / 2);
+            }
+            return None;
+        }
+        p = body + elen;
+    }
+    None
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for FragWriter<T> {
@@ -820,6 +857,18 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for FragWriter<T> {
         cx: &mut TaskCtx<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.sni_split {
+            self.sni_split = false;
+            if let Some(k) = sni_split_at(buf) {
+                if k > 0 && k < buf.len() {
+                    let r = Pin::new(&mut self.inner).poll_write(cx, &buf[..k]);
+                    if let Poll::Ready(Ok(w)) = &r {
+                        self.left = self.left.saturating_sub(*w);
+                    }
+                    return r;
+                }
+            }
+        }
         if self.left == 0 {
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
@@ -849,12 +898,13 @@ async fn tls_connect(
     sni: &str,
     tcp: TcpStream,
     frag: usize,
+    sni_split: bool,
 ) -> Result<tokio_rustls::client::TlsStream<FragWriter<TcpStream>>> {
     let name = rustls_pki_types::ServerName::try_from(sni.to_string()).context("invalid sni")?;
     Ok(connector
         .as_ref()
         .unwrap()
-        .connect(name, FragWriter::new(tcp, frag))
+        .connect(name, FragWriter::new(tcp, frag, sni_split))
         .await?)
 }
 
@@ -1163,7 +1213,7 @@ mod quic {
     }
 
     fn local() -> &'static str {
-        BIND.get().map(String::as_str).unwrap_or("0.0.0.0:0")
+        BIND.get().map_or("0.0.0.0:0", String::as_str)
     }
 
     static CUBIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

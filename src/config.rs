@@ -56,6 +56,7 @@ pub struct Config {
 
     pub tls_fingerprint: Option<String>,
     pub tls_frag: Option<usize>,
+    pub tls_split: Option<bool>,
     pub pace_burst: Option<usize>,
     pub pace_gap_us: Option<u64>,
     pub pace_pps: Option<usize>,
@@ -271,8 +272,12 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let mut cfg: Config = toml::from_str(&text).context("parsing config TOML")?;
-        strict_tables(&text)?;
+        Config::parse(&text, path)
+    }
+
+    pub fn parse(text: &str, path: &Path) -> Result<Config> {
+        let mut cfg: Config = toml::from_str(text).context("parsing config TOML")?;
+        strict_tables(text)?;
         cfg.source = Some(path.to_path_buf());
         match cfg.role.as_str() {
             "entry" | "exit" => {
@@ -404,9 +409,6 @@ pub const LIMIT_KEYS: &[&str] = &[
 pub const INBOUND_KEYS: &[&str] = &["tag", "type", "listen", "username", "password"];
 pub const FORWARD_KEYS: &[&str] = &["listen", "target", "udp", "proxy_protocol"];
 
-/// `[[inbound]]` and `[[forward]]` flatten their limits, and serde will not let a
-/// flattened struct deny unknown fields. Without this, a top-level key written
-/// after one of those tables belongs to it, is ignored, and silently does nothing.
 fn strict_tables(text: &str) -> Result<()> {
     let doc: toml::Value = toml::from_str(text).context("parsing config TOML")?;
     for (table, own) in [("inbound", INBOUND_KEYS), ("forward", FORWARD_KEYS)] {
