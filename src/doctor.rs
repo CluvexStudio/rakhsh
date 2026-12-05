@@ -1031,7 +1031,7 @@ impl Report {
         if good.is_empty() {
             return String::from(
                 "# No carrier completed a handshake and held it.\n\
-                 # Nothing here would work; try a different port or address.\n",
+                 # Nothing here would work: try other carriers, or other ports for those that use one.\n",
             );
         }
         let mut s = String::from(
