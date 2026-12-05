@@ -59,12 +59,27 @@ they are resolved abroad.
 tag = "proxy"
 type = "mixed"                 # socks | http | mixed
 listen = "127.0.0.1:1080"      # non-loopback without a login logs a warning
-# username = "u"  password = "p"
+# username = "u"
+# password = "p"
 
-[[outbound]]  tag = "tunnel"  type = "tunnel"
-[[outbound]]  tag = "direct"  type = "direct"
-[[outbound]]  tag = "block"   type = "block"
-# [[outbound]] tag = "up" type = "socks" server = "10.0.0.2:1080" username = ".." password = ".."
+[[outbound]]
+tag = "tunnel"
+type = "tunnel"
+
+[[outbound]]
+tag = "direct"
+type = "direct"
+
+[[outbound]]
+tag = "block"
+type = "block"
+
+# [[outbound]]
+# tag = "up"
+# type = "socks"
+# server = "10.0.0.2:1080"
+# username = ".."
+# password = ".."
 
 [route]
 final = "tunnel"
